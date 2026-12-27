@@ -1,0 +1,24 @@
+[package]
+name = "mindoodb"
+description = "A database that people share: on the device, offline, synced through servers that cannot read it"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version = "1.95"
+
+[features]
+default = ["direct"]
+# Sync from device to device without a server. Brings Iroh and Tokio.
+direct = ["dep:mdb-iroh"]
+
+[dependencies]
+mindoodb-core.workspace = true
+mdb-iroh = { path = "../mdb-iroh", optional = true }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

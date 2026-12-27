@@ -1,0 +1,11 @@
+[env]
+# SQLCipher takes its cryptography from crates/core/src/sqlite/cipher.rs, not from OpenSSL or CommonCrypto.
+LIBSQLITE3_FLAGS = "-DSQLCIPHER_CRYPTO_CUSTOM=mindoodb_cipher_setup"
+# The same in browsers.
+SQLITE_WASM_RS_FLAGS = "-USQLCIPHER_CRYPTO_LIBTOMCRYPT -DSQLCIPHER_CRYPTO_CUSTOM=mindoodb_cipher_setup"
+
+# The tool with which rustc strips leaves the string table unaligned now and then, and macOS 27 and
+# iOS 27 load no such library. There is nothing to strip on Apple systems anyway: debug information
+# stays in the object files.
+[target.'cfg(target_vendor = "apple")']
+rustflags = ["-C", "strip=none"]
