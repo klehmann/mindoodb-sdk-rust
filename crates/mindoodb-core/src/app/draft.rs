@@ -5,7 +5,7 @@
 use super::App;
 use crate::db::Db;
 use crate::draft::{Difference, Part, TenantDraft};
-use crate::tenant::Tenant;
+use crate::tenant::{Kind, SharedStore, Tenant};
 use crate::time::TimeBasis;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -38,6 +38,14 @@ pub(super) fn database<'t>(tenant: &'t Tenant, db: &str) -> Result<Db<'t>> {
     match split(db) {
         Some((id, name)) => draft(tenant, id)?.open_db(name),
         None => tenant.open_db(db),
+    }
+}
+/// Where the entries are: a draft has its own on top of those of the live database, the past has none.
+pub(super) fn entries(tenant: &Tenant, db: &str, kind: Kind) -> Result<SharedStore> {
+    match (split(db), split_past(db)) {
+        (Some((id, name)), _) => draft(tenant, id)?.store(name, kind),
+        (_, Some((_, _, name))) => tenant.store(name, kind),
+        _ => tenant.store(db, kind),
     }
 }
 fn draft<'t>(tenant: &'t Tenant, id: &str) -> Result<TenantDraft<'t>> {

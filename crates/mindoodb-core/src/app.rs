@@ -2,8 +2,8 @@
 //! of this device, with documents and queries as JSON. Everything waits until it is done, so
 //! an app calls it from a thread of its own.
 mod admin;
+mod admin_key;
 mod database;
-#[cfg(not(target_family = "wasm"))]
 mod direct;
 mod directory;
 mod documents;
@@ -14,16 +14,16 @@ mod host;
 mod local;
 mod others;
 mod person;
+mod recovery;
 mod show;
 mod team;
 mod walk;
 pub use admin::{Access, AccessRule, Group, Member, MemberDevice, Operation};
-#[cfg(not(target_family = "wasm"))]
 pub use direct::Device;
 pub use files::FileReader;
 #[cfg(not(target_family = "wasm"))]
 pub use files::FileWriter;
-pub use host::Part;
+pub use host::{Part, With};
 pub use local::{LocalDatabase, OnlyHere, Wiped};
 pub use team::JoinRequest;
 pub use walk::Walk;
@@ -38,10 +38,11 @@ use crate::lock::Mutex;
 use crate::person::State;
 use crate::query::Query;
 use crate::rights::{JOIN_REQUESTS_DB, USER_DIRECTORY_DB};
+use crate::rpc::{connects_later, line_to, Line, Locator, Question};
 use crate::store::{Location, Storage};
 use crate::sync::HttpClient;
 use crate::tenant::Kind;
-use crate::transfer::{AccessDenied, Known, Options, Outcome, Peer, Phase, Progress, RateLimited};
+use crate::transfer::{AccessDenied, Known, Options, Outcome, Peer, Phase, Progress, RateLimited, Rejected};
 use crate::trust::DIRECTORY_DB;
 use crate::user::PrivateUserId;
 use crate::watch::Watch;
@@ -54,6 +55,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+use admin_key::AdminState;
+pub use admin_key::{AdminAccess, AdminKey, AdminKeySheet};
+pub use recovery::{Help, RecoveryContacts, RecoveryProtection};
 
 const ACCOUNT: &str = "account.json";
 const KEYS: &str = "keys.bag";
@@ -130,10 +135,25 @@ pub struct SyncRun {
     closed: Option<anyhow::Error>,
     /// Of this step, if it stopped in between.
     known: Option<Known>,
+    /// Only for one that `start_sync_of` made.
+    refusals: Option<Arc<Mutex<Vec<Rejected>>>>,
 }
 impl SyncRun {
     fn is_over(&self) -> bool {
         self.step >= self.until
+    }
+    /// What this program has to ask before the next part, if it does that itself.
+    pub fn question(&self) -> Option<Question> {
+        self.to.later()?.question()
+    }
+    pub fn answer(&self, a: std::result::Result<Vec<u8>, String>) {
+        if let Some(line) = self.to.later() {
+            line.later().inspect(|l| l.answer(a));
+        }
+    }
+    /// What the other side did not take, also after the last part. Only for one that `start_sync_of` made.
+    pub fn refusals(&self) -> Option<Arc<Mutex<Vec<Rejected>>>> {
+        self.refusals.clone()
     }
     /// The next part is the last one, and does nothing any more.
     pub fn cancel(&mut self) {
@@ -142,9 +162,20 @@ impl SyncRun {
 }
 /// With whom.
 enum Other {
-    Server(String),
-    #[cfg(not(target_family = "wasm"))]
-    Device(Arc<crate::rpc::Line>),
+    /// As somebody else than the person here, if there is one.
+    Server(String, Option<Box<Identity>>),
+    Device(Arc<Line>),
+}
+impl Other {
+    /// If somebody else has to bring the answers, see `rpc::Later`.
+    fn later(&self) -> Option<Arc<Line>> {
+        let line = match self {
+            Self::Server(url, _) if connects_later() && Locator::is_one(url) => line_to(url).ok(),
+            Self::Server(..) => None,
+            Self::Device(line) => Some(line.clone()),
+        };
+        line.filter(|l| l.later().is_some())
+    }
 }
 /// Documents and files, each in both directions.
 const STEPS: usize = 4;
@@ -160,7 +191,7 @@ pub struct App {
     tenant: Arc<Tenant>,
     dir: PathBuf,
     account: Mutex<Account>,
-    admin: Option<Identity>,
+    admin: Mutex<AdminState>,
     /// The app keeps the keys, see `App::open_with`. Nothing of the account is in a file.
     is_guest: bool,
     /// `KeyBag::cursor` of what is in the file.
@@ -169,9 +200,7 @@ pub struct App {
     stop: AtomicBool,
     /// Another device brought something for the directories during a `sync`.
     unsettled: AtomicBool,
-    #[cfg(not(target_family = "wasm"))]
     direct: Mutex<Option<Arc<direct::Direct>>>,
-    #[cfg(not(target_family = "wasm"))]
     known: Mutex<direct::Known>,
 }
 
@@ -228,7 +257,7 @@ impl App {
         let wrapping = WrappingKey::derive(&user.user_encryption_key_pair.private_key, password)?;
         let keys = Self::load_keys(dir, &wrapping)?;
         let tenant = Tenant::open(&account.tenant, &account.admin_key, user, password, keys, Self::location(dir)?)?;
-        let admin = account.admin.as_ref().map(|a| a.unlock(password)).transpose()?;
+        let admin = AdminState::of(&account, password)?;
         let saved = Mutex::new(tenant.keys().cursor());
         Ok(Self {
             tenant: others::opened(tenant),
@@ -240,9 +269,7 @@ impl App {
             syncing: Mutex::default(),
             stop: AtomicBool::default(),
             unsettled: AtomicBool::default(),
-            #[cfg(not(target_family = "wasm"))]
             direct: Mutex::default(),
-            #[cfg(not(target_family = "wasm"))]
             known: Mutex::default(),
         })
     }
@@ -330,13 +357,15 @@ impl App {
         let (t, _) = Tenant::enter(&server, &found, &w.user, password, keys, Self::location(dir)?)?;
         let app = Self::keep(t, dir, password, None, Some(server))?;
         crate::disk::delete(&dir.join(REQUEST))?;
+        // The person is back in any case, and can name them again.
+        let _ = app.renew_recovery_contacts();
         Ok(Some(app))
     }
     /// The account last: with it the tenant exists.
     fn keep(tenant: Tenant, dir: &Path, password: &str, admin: Option<PrivateUserId>, server: Option<String>) -> Result<Self> {
         let (id, admin_key) = (tenant.id().to_string(), tenant.root_admin().to_string());
         let account = Account { tenant: id, admin_key, user: tenant.private_user(password)?, admin, server };
-        let admin = account.admin.as_ref().map(|a| a.unlock(password)).transpose()?;
+        let admin = AdminState::of(&account, password)?;
         let json = serde_json::to_vec(&account)?;
         let app = Self {
             tenant: others::opened(tenant),
@@ -348,9 +377,7 @@ impl App {
             syncing: Mutex::default(),
             stop: AtomicBool::default(),
             unsettled: AtomicBool::default(),
-            #[cfg(not(target_family = "wasm"))]
             direct: Mutex::default(),
-            #[cfg(not(target_family = "wasm"))]
             known: Mutex::default(),
         };
         app.save_keys()?;
@@ -436,9 +463,10 @@ impl App {
     pub fn label(&self) -> Result<String> {
         Ok(self.tenant.label()?.unwrap_or_default())
     }
-    /// For what only an administrator may do. None on devices that joined.
-    pub fn admin(&self) -> Option<&Identity> {
-        self.admin.as_ref()
+    /// For what only an administrator may do. None on devices that joined, and where the key is locked, see
+    /// `App::admin_key`.
+    pub fn admin(&self) -> Option<Arc<Identity>> {
+        self.admin.lock().unwrap().open()
     }
     /// The same with encrypted keys, as it is in the directory.
     pub fn admin_user(&self) -> Option<PrivateUserId> {
@@ -561,7 +589,7 @@ impl App {
     }
     /// The same and tells how far it is, after each batch and from the thread that has it.
     pub fn sync_with(&self, dbs: &[&str], tell: &(dyn Fn(SyncProgress) + Sync)) -> Result<Synced> {
-        self.run_sync(Other::Server(self.server().context("no server is set")?), dbs, tell)
+        self.run_sync(self.to_server()?, dbs, tell)
     }
     fn run_sync(&self, to: Other, dbs: &[&str], tell: &(dyn Fn(SyncProgress) + Sync)) -> Result<Synced> {
         let mut run = self.start(to, dbs)?;
@@ -571,7 +599,10 @@ impl App {
     /// For a program that has nothing but this thread and other work for it: a `sync` to be done in
     /// parts, by `sync_part`.
     pub fn start_sync(&self, dbs: &[&str]) -> Result<SyncRun> {
-        self.start(Other::Server(self.server().context("no server is set")?), dbs)
+        self.start(self.to_server()?, dbs)
+    }
+    fn to_server(&self) -> Result<Other> {
+        Ok(Other::Server(self.server().context("no server is set")?, None))
     }
     /// Goes on until `pause` says so after a batch. The result comes once at the end, also if it was
     /// cancelled in between.
@@ -583,7 +614,15 @@ impl App {
     ) -> Result<std::result::Result<Synced, SyncRun>> {
         #[cfg(target_family = "wasm")]
         let _parts = crate::transport::InParts::new();
-        self.go_on(&mut run, tell, pause)?;
+        // Everything until the next pause may happen again, so there is one after each batch.
+        let line = run.to.later();
+        let later = line.as_ref().and_then(|l| l.later());
+        let done = self.go_on(&mut run, tell, &|| later.is_some() || pause());
+        if later.is_some_and(|l| l.is_open()) {
+            return Ok(Err(run));
+        }
+        later.inspect(|l| l.forget());
+        done?;
         if run.is_over() || run.done.cancelled {
             return self.result(run).map(Ok);
         }
@@ -597,7 +636,19 @@ impl App {
         rest.retain(|db| !first.contains(&db.as_str()) && db != JOIN_REQUESTS_DB);
         let dbs: Vec<String> = first.map(String::from).into_iter().chain(rest).collect();
         let until = dbs.len() * STEPS;
-        Ok(SyncRun { to, dbs, asked, done: Synced::default(), bytes: 0, step: 0, part: 0., until, closed: None, known: None })
+        Ok(SyncRun {
+            to,
+            dbs,
+            asked,
+            done: Synced::default(),
+            bytes: 0,
+            step: 0,
+            part: 0.,
+            until,
+            closed: None,
+            known: None,
+            refusals: None,
+        })
     }
     fn go_on(&self, run: &mut SyncRun, tell: &(dyn Fn(SyncProgress) + Sync), pause: &(dyn Fn() -> bool + Sync)) -> Result<()> {
         let _one = self.syncing.lock().unwrap();
@@ -640,6 +691,7 @@ impl App {
             self.tenant.reconcile_user_keys(false)?;
             self.tenant.reconcile_keys()?;
             self.save_keys()?;
+            self.take_admin_answer()?;
         }
         Ok(())
     }
@@ -652,35 +704,34 @@ impl App {
         let db = self.db(id)?;
         let is_directory = id == DIRECTORY_DB || id == USER_DIRECTORY_DB;
         let (docs, files): (Box<dyn Peer>, Box<dyn Peer>) = match &run.to {
-            Other::Server(url) => {
-                let docs = match (&self.admin, id) {
-                    (Some(admin), DIRECTORY_DB) => HttpClient::connect_as_admin(url, self.tenant.id(), id, admin),
+            Other::Server(url, who) => {
+                let docs = match (who, &self.admin(), id) {
+                    (Some(who), ..) => HttpClient::connect(url, self.tenant.id(), id, who),
+                    (_, Some(admin), DIRECTORY_DB) => HttpClient::connect_as_admin(url, self.tenant.id(), id, admin),
                     _ => HttpClient::connect(url, self.tenant.id(), id, &self.tenant.who),
                 };
                 (Box::new(docs.clone()), Box::new(docs.of(Kind::Attachments)))
             }
-            #[cfg(not(target_family = "wasm"))]
             Other::Device(line) => {
                 let at = |kind| crate::rpc::PeerStore::on(line, self.tenant.id(), id, kind);
                 let docs = at(Kind::Docs);
-                match docs.head() {
-                    // It does not have this one.
-                    Err(e) if !is_directory && e.is::<crate::rpc::Refused>() => {
-                        run.step = (run.step / STEPS + 1) * STEPS;
-                        return Ok(());
-                    }
-                    head => head?,
-                };
+                if run.step.is_multiple_of(STEPS) && run.known.is_none() && run.refusals.is_none() {
+                    match docs.head() {
+                        // It does not have this one.
+                        Err(e) if !is_directory && e.is::<crate::rpc::Refused>() => {
+                            run.step = (run.step / STEPS + 1) * STEPS;
+                            return Ok(());
+                        }
+                        head => head?,
+                    };
+                }
                 (Box::new(docs), Box::new(at(Kind::Attachments)))
             }
         };
-        #[cfg(not(target_family = "wasm"))]
         let is_device = matches!(run.to, Other::Device(_));
-        #[cfg(target_family = "wasm")]
-        let is_device = false;
         for (is_file, sending) in [(false, false), (false, true), (true, false), (true, true)].into_iter().skip(run.step % STEPS) {
             // Usually only administrators have something for the directory of a server. A device sees for itself.
-            let may_have = id != DIRECTORY_DB || is_device || self.admin.is_some() || run.asked.iter().any(|db| db == id);
+            let may_have = id != DIRECTORY_DB || is_device || run.asked.iter().any(|db| db == id) || self.is_admin();
             let is_needed = if is_file { !is_directory } else { !sending || may_have };
             if is_needed {
                 let (step, steps) = (run.step as f64, (run.dbs.len() * STEPS) as f64);
@@ -711,13 +762,20 @@ impl App {
                         self.stop.store(true, Ordering::Relaxed);
                     }
                 };
-                let o = Options { progress: Some(&progress), cancel: Some(&self.stop), known: Some(&known), ..Default::default() };
+                // Such a one has one question at a time.
+                let parallel = if run.to.later().is_some() { 1 } else { Options::default().parallel };
+                let o =
+                    Options { progress: Some(&progress), cancel: Some(&self.stop), known: Some(&known), parallel, ..Default::default() };
                 let peer = &**if is_file { &files } else { &docs };
-                let done: Outcome = if sending { db.push_to(peer, &o)? } else { db.pull(peer, &o, is_device)? };
+                let done = if sending { db.push_to(peer, &o) } else { db.pull(peer, &o, is_device) };
+                let done: Outcome = done.inspect_err(|_| run.known = known.lock().unwrap().take())?;
                 let count = if sending { &mut run.done.sent } else { &mut run.done.received };
                 *count += done.transferred;
                 run.bytes += done.payload_bytes;
                 run.done.refused += if sending { done.rejected.len() } else { 0 };
+                if let Some(all) = &run.refusals {
+                    all.lock().unwrap().extend(done.rejected);
+                }
                 if done.cancelled || self.stop.load(Ordering::Relaxed) {
                     let is_done = !done.cancelled;
                     (run.step, run.part) = if is_done { (run.step + 1, 0.) } else { (run.step, *furthest.lock().unwrap()) };
@@ -727,6 +785,9 @@ impl App {
                 }
             }
             (run.step, run.part) = (run.step + 1, 0.);
+            if let Some(line) = run.to.later() {
+                line.later().inspect(|l| l.forget());
+            }
             if run.is_over() {
                 break;
             }
@@ -736,7 +797,7 @@ impl App {
     /// Lets everyone in who asked with an invitation link of this tenant. An app should show
     /// the requests and their codes to the administrator first, see `Tenant::join_requests`.
     pub fn admit_everyone(&self) -> Result<Vec<String>> {
-        let admin = self.admin().context("only an administrator can let others in")?;
+        let admin = &*self.need_admin()?;
         let server = self.server().context("no server is set")?;
         self.tenant.sync_join_requests(&server, admin)?;
         let waiting = self.tenant.join_requests(admin, false)?;
@@ -776,9 +837,9 @@ impl App {
         Ok(self.tenant.can_certify_devices()? || self.forgotten_right()?.is_some())
     }
     /// Whoever founded a tenant before 0.0.3 does not have it, though nobody took it away.
-    fn forgotten_right(&self) -> Result<Option<(&Identity, String)>> {
+    fn forgotten_right(&self) -> Result<Option<(Arc<Identity>, String)>> {
         let none = self.tenant.device_self_grant(&self.tenant.my_name()?)?.is_none();
-        let Some(admin) = self.admin.as_ref().filter(|_| none) else { return Ok(None) };
+        let Some(admin) = self.admin().filter(|_| none) else { return Ok(None) };
         Ok(self.tenant.device_self_grant_key()?.map(|key| (admin, key)))
     }
     /// Adds another device of the person at this one, without an administrator, and gives it the
@@ -793,10 +854,11 @@ impl App {
         // What the administrator granted, and which devices there are.
         self.sync(&[])?;
         if let Some((admin, key)) = self.forgotten_right()? {
-            self.tenant.set_device_self_grant(admin, &me, Some(&key))?;
+            self.tenant.set_device_self_grant(&admin, &me, Some(&key))?;
         }
         ensure!(self.can_add_devices()?, "this person may not add devices: an administrator has to let the device in");
         self.tenant.certify_device(&r.signing_public_key, &r.encryption_public_key, r.label.as_deref())?;
+        self.share_with_new_device(&r)?;
         let done = self.sync(&[])?;
         ensure!(done.refused == 0, "the server did not take the new device");
         Ok(())
@@ -858,10 +920,10 @@ mod tests {
         let app = App::found(&dir, "Our team", user, "pw").unwrap();
         assert!(!app.tenant.can_certify_devices().unwrap() && app.can_add_devices().unwrap());
         let (admin, key) = app.forgotten_right().unwrap().unwrap();
-        app.tenant.set_device_self_grant(admin, "cn=Anna/o=Team", Some(&key)).unwrap();
+        app.tenant.set_device_self_grant(&admin, "cn=Anna/o=Team", Some(&key)).unwrap();
         assert!(app.tenant.can_certify_devices().unwrap() && app.forgotten_right().unwrap().is_none());
         // What an administrator took stays taken.
-        app.tenant.set_device_self_grant(app.admin.as_ref().unwrap(), "cn=Anna/o=Team", None).unwrap();
+        app.tenant.set_device_self_grant(&app.admin().unwrap(), "cn=Anna/o=Team", None).unwrap();
         assert!(!app.can_add_devices().unwrap());
         drop(app);
         std::fs::remove_dir_all(&dir).unwrap();

@@ -12,19 +12,25 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
+#[cfg(not(target_family = "wasm"))]
+mod events;
 mod http;
+mod later;
 mod locator;
 pub mod loopback;
 mod store;
 pub use crate::asked::STORE_METHODS;
 pub(crate) use crate::asked::{mark_bytes, plain};
-pub(crate) use http::{ask, open_feed};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use events::open_feed;
+pub(crate) use http::ask;
 pub use http::{feed_event, Request};
+pub use later::{Later, NotYet, Question};
 pub use locator::Locator;
 pub use store::{answer_for_store, PeerStore};
 
@@ -139,9 +145,14 @@ pub fn call_on(stream: &dyn Stream, method: &str, args: Value, scope: &Scope) ->
     call_as(stream, id, method, args, scope)
 }
 fn call_as(stream: &dyn Stream, id: u64, method: &str, args: Value, scope: &Scope) -> Result<Value> {
-    stream.send(&encode(&json!({ "id": id, "method": method, "args": args, "ctx": scope }))?)?;
-    let answer = stream.recv(Some(PATIENCE))?.ok_or_else(|| broken("Iroh stream closed"))?;
-    let mut answer: Value = serde_json::from_slice(&answer).context("the answer is not JSON")?;
+    stream.send(&request(id, method, args, scope)?)?;
+    read_answer(id, &stream.recv(Some(PATIENCE))?.ok_or_else(|| broken("Iroh stream closed"))?)
+}
+fn request(id: u64, method: &str, args: Value, scope: &Scope) -> Result<Vec<u8>> {
+    encode(&json!({ "id": id, "method": method, "args": args, "ctx": scope }))
+}
+fn read_answer(id: u64, answer: &[u8]) -> Result<Value> {
+    let mut answer: Value = serde_json::from_slice(answer).context("the answer is not JSON")?;
     if answer["id"] != id {
         return Err(broken(format!("Iroh response id mismatch: expected {id}, got {}", answer["id"])));
     }
@@ -158,9 +169,14 @@ fn call_as(stream: &dyn Stream, id: u64, method: &str, args: Value, scope: &Scop
 /// The connection to one peer, which all calls to it share. Connects when needed and again
 /// after it broke.
 pub struct Line {
-    endpoint: Arc<dyn Endpoint>,
+    to: To,
     ticket: String,
     open: Mutex<Option<Arc<dyn Connection>>>,
+}
+enum To {
+    Endpoint(Arc<dyn Endpoint>),
+    /// Somebody else asks.
+    Later(Later),
 }
 struct Closing(Arc<dyn Stream>);
 impl Drop for Closing {
@@ -170,12 +186,26 @@ impl Drop for Closing {
 }
 impl Line {
     pub fn new(endpoint: Arc<dyn Endpoint>, ticket: &str) -> Self {
-        Self { endpoint, ticket: ticket.into(), open: Mutex::default() }
+        Self { to: To::Endpoint(endpoint), ticket: ticket.into(), open: Mutex::default() }
+    }
+    /// See `rpc::Later`.
+    pub fn without_endpoint(address: &str) -> Self {
+        Self { to: To::Later(Later::default()), ticket: address.into(), open: Mutex::default() }
+    }
+    pub fn later(&self) -> Option<&Later> {
+        match &self.to {
+            To::Later(l) => Some(l),
+            To::Endpoint(_) => None,
+        }
+    }
+    pub fn question(&self) -> Option<Question> {
+        Some(Question { address: self.ticket.clone(), frame: self.later()?.question()? })
     }
     pub fn address(&self) -> &str {
         &self.ticket
     }
     pub fn stream(&self) -> Result<Arc<dyn Stream>> {
+        let To::Endpoint(endpoint) = &self.to else { bail!(NotYet) };
         let mut open = self.open.lock().unwrap();
         if let Some(c) = &*open {
             if let Ok(s) = c.open() {
@@ -183,12 +213,15 @@ impl Line {
             }
             *open = None;
         }
-        let c = self.endpoint.connect(&self.ticket)?;
+        let c = endpoint.connect(&self.ticket)?;
         let s = c.open()?;
         *open = Some(c);
         Ok(s)
     }
     pub fn call(&self, method: &str, args: Value, scope: &Scope) -> Result<Value> {
+        if let To::Later(l) = &self.to {
+            return l.ask(method, args, scope);
+        }
         call_on(&*Closing(self.stream()?).0, method, args, scope)
     }
     /// Frames until one side ends it.
@@ -218,14 +251,25 @@ pub fn use_endpoint(endpoint: Option<Arc<dyn Endpoint>>) {
 pub fn has_endpoint() -> bool {
     ENDPOINT.read().unwrap().is_some()
 }
+static LATER: AtomicBool = AtomicBool::new(cfg!(target_family = "wasm"));
+/// From now on whoever syncs brings the answers itself, see `Later`. In a browser it is always so.
+pub fn connect_later() {
+    LATER.store(true, Ordering::Relaxed);
+}
+pub(crate) fn connects_later() -> bool {
+    LATER.load(Ordering::Relaxed)
+}
 /// To a server at an address with `iroh:`.
 pub(crate) fn line_to(server: &str) -> Result<Arc<Line>> {
     let to = Locator::parse(server)?;
     ensure!(!to.ticket.is_empty(), "{server}: url is an endpoint id only; store a full ticket to dial");
-    let endpoint = ENDPOINT.read().unwrap().clone();
-    let endpoint = endpoint.with_context(|| format!("{server}: requires iroh.enabled and a ready Iroh endpoint"))?;
+    let new = match ENDPOINT.read().unwrap().clone() {
+        _ if connects_later() => Line::without_endpoint(&to.ticket),
+        Some(e) => Line::new(e, &to.ticket),
+        None => bail!("{server}: requires iroh.enabled and a ready Iroh endpoint"),
+    };
     let mut lines = LINES.lock().unwrap();
-    Ok(lines.entry(to.ticket.clone()).or_insert_with(|| Arc::new(Line::new(endpoint, &to.ticket))).clone())
+    Ok(lines.entry(to.ticket.clone()).or_insert_with(|| Arc::new(new)).clone())
 }
 
 // ---- the side that answers
@@ -264,36 +308,41 @@ struct Asked {
 /// Answers what comes in on a stream until it is closed.
 pub fn serve(stream: &Arc<dyn Stream>, handler: &Handler, heartbeat: Duration) -> Result<()> {
     while let Some(frame) = stream.recv(Some(IDLE))? {
-        let q: Asked = serde_json::from_slice(&frame).context("not a call")?;
+        let (answer, feed) = reply_to(&frame, stream.peer(), handler)?;
         drop(frame);
-        let scope = q.ctx.unwrap_or_default();
-        let reply = match &q.args {
-            Value::Null => Ok(&[][..]),
-            Value::Array(a) => Ok(&a[..]),
-            // Something that only looks like one could pass a check and still be used.
-            _ => Err(anyhow::anyhow!("Iroh RPC {} needs its arguments as an array", q.method)),
-        };
-        let reply = reply.and_then(|args| handler(&Call { method: &q.method, args, scope: &scope, peer: stream.peer() }));
-        let answer = match reply {
-            Ok(Reply::Feed(f)) => {
-                stream.send(&encode(&json!({ "id": q.id, "ok": true, "result": { "subscribed": true } }))?)?;
-                return pass_on(stream, f, heartbeat);
-            }
-            Ok(Reply::Value(v)) => encode(&json!({ "id": q.id, "ok": true, "result": v })),
-            Err(e) => Err(e),
-        };
-        let answer = answer.or_else(|e| {
-            let mut out = json!({ "id": q.id, "ok": false, "error": e.to_string() });
-            if let Some(r) = e.downcast_ref::<Refused>() {
-                out["errorType"] = json!(r.kind);
-                out["status"] = json!(r.status);
-                out.as_object_mut().expect("is one").retain(|_, v| !v.is_null());
-            }
-            encode(&out)
-        })?;
         stream.send(&answer)?;
+        if let Some(f) = feed {
+            return pass_on(stream, f, heartbeat);
+        }
     }
     Ok(())
+}
+/// The frame that answers this one, and what follows it.
+pub fn reply_to(frame: &[u8], peer: Option<&str>, handler: &dyn Fn(&Call) -> Result<Reply>) -> Result<(Vec<u8>, Option<Feed>)> {
+    let q: Asked = serde_json::from_slice(frame).context("not a call")?;
+    let scope = q.ctx.unwrap_or_default();
+    let reply = match &q.args {
+        Value::Null => Ok(&[][..]),
+        Value::Array(a) => Ok(&a[..]),
+        // Something that only looks like one could pass a check and still be used.
+        _ => Err(anyhow::anyhow!("Iroh RPC {} needs its arguments as an array", q.method)),
+    };
+    let reply = reply.and_then(|args| handler(&Call { method: &q.method, args, scope: &scope, peer }));
+    let answer = match reply {
+        Ok(Reply::Feed(f)) => return Ok((encode(&json!({ "id": q.id, "ok": true, "result": { "subscribed": true } }))?, Some(f))),
+        Ok(Reply::Value(v)) => encode(&json!({ "id": q.id, "ok": true, "result": v })),
+        Err(e) => Err(e),
+    };
+    let answer = answer.or_else(|e| {
+        let mut out = json!({ "id": q.id, "ok": false, "error": e.to_string() });
+        if let Some(r) = e.downcast_ref::<Refused>() {
+            out["errorType"] = json!(r.kind);
+            out["status"] = json!(r.status);
+            out.as_object_mut().expect("is one").retain(|_, v| !v.is_null());
+        }
+        encode(&out)
+    })?;
+    Ok((answer, None))
 }
 fn pass_on(stream: &Arc<dyn Stream>, f: Feed, heartbeat: Duration) -> Result<()> {
     let Feed { frames, stop } = f;

@@ -1,5 +1,5 @@
 use crate::draft::Info;
-use crate::{Administration, Database, Draft, Error, Result};
+use crate::{AdminKey, Administration, Database, Draft, Error, Help, Recovery, Result};
 use mindoodb_core::app::App;
 use mindoodb_core::live;
 use std::path::Path;
@@ -115,14 +115,21 @@ impl Tenant {
     pub fn enter(directory: impl AsRef<Path>, password: &str, server: Option<&str>) -> Result<Option<Self>> {
         Ok(App::enter(directory.as_ref(), password, server)?.map(|a| Self(Arc::new(a))))
     }
+    /// Makes this device one of somebody who has lost all of theirs, with the [`help`](Recovery::help) of two contacts, or
+    /// with one sheet and its password. `password` is a new one for this device. None if the server wants to be left alone:
+    /// then go on with [`enter`](Self::enter). Contacts are renewed: what the two gave is worthless afterwards.
+    pub fn recover(directory: impl AsRef<Path>, password: &str, device: &str, help: &[Help], server: Option<&str>) -> Result<Option<Self>> {
+        Ok(App::recover(directory.as_ref(), password, device, help, server)?.map(|a| Self(Arc::new(a))))
+    }
 
     // ---- the server
 
     pub fn server(&self) -> Option<String> {
         self.0.server()
     }
+    /// Also while the key is locked, see [`admin_key`](Self::admin_key).
     pub fn is_admin(&self) -> bool {
-        self.0.admin().is_some()
+        self.0.is_admin()
     }
     /// Puts the tenant on a server. `user` is the identity file of somebody who may create tenants there, as text, with its
     /// password.
@@ -189,6 +196,12 @@ impl Tenant {
     /// Members, groups and rights.
     pub fn administration(&self) -> Administration {
         Administration(self.0.clone())
+    }
+    pub fn admin_key(&self) -> AdminKey {
+        AdminKey(self.0.clone())
+    }
+    pub fn recovery(&self) -> Recovery {
+        Recovery(self.0.clone())
     }
     /// A link with which people can ask to join for so many days. `label` is a note for administrators.
     pub fn invite(&self, label: Option<&str>, days: u32) -> Result<String> {

@@ -1,10 +1,10 @@
 //! Devices of the tenant that sync with each other, without a server in between. Each writes
 //! down in the user directory where it can be reached; that has to come around once, by a
 //! server. What a device may see and write is the same as with one, see `from_device`.
-use super::{App, Other, SyncProgress, Synced};
+use super::{App, Other, SyncProgress, SyncRun, Synced};
 use crate::lock::Mutex;
 use crate::rights::USER_DIRECTORY_DB;
-use crate::rpc::{answer_for_store, listen, Call, Endpoint, Handler, Line, Listening, Refused, Reply, STORE_METHODS};
+use crate::rpc::{answer_for_store, listen, reply_to, Call, Endpoint, Handler, Line, Listening, Refused, Reply, STORE_METHODS};
 use crate::tenant::Kind;
 use crate::trust::{DIRECTORY_DB, HEAD};
 use anyhow::{bail, ensure, Context, Result};
@@ -30,7 +30,9 @@ pub struct Device {
 }
 
 pub(super) struct Direct {
-    pub endpoint: Arc<dyn Endpoint>,
+    id: String,
+    /// Without one the program connects by itself, see `App::start_direct_later`.
+    endpoint: Option<Arc<dyn Endpoint>>,
     lines: Mutex<HashMap<String, Arc<Line>>>,
 }
 /// Signing keys by endpoint, and the state of the directories they are from.
@@ -48,11 +50,7 @@ impl App {
     /// From now on other devices of the tenant can sync with this one, and `sync_device` works.
     /// They learn about it by the next `sync`.
     pub fn start_direct(self: &Arc<Self>, endpoint: Arc<dyn Endpoint>, label: &str) -> Result<()> {
-        self.tenant.publish_peer_device(endpoint.id(), Some(label))?;
-        let direct = Direct { endpoint: endpoint.clone(), lines: Mutex::default() };
-        if let Some(old) = self.direct.lock().unwrap().replace(Arc::new(direct)) {
-            old.close();
-        }
+        self.begin_direct(endpoint.id(), Some(endpoint.clone()), label)?;
         let (app, asked) = (Arc::downgrade(self), Arc::downgrade(self));
         let authorize = move |peer: Option<&str>| {
             let known = peer.zip(app.upgrade()).map(|(peer, app)| app.key_of(peer));
@@ -67,6 +65,37 @@ impl App {
         std::thread::Builder::new().name("devices".into()).spawn(move || listen(&*endpoint, handler, o))?;
         Ok(())
     }
+    fn begin_direct(&self, id: &str, endpoint: Option<Arc<dyn Endpoint>>, label: &str) -> Result<()> {
+        self.tenant.publish_peer_device(id, Some(label))?;
+        let direct = Direct { id: id.to_lowercase(), endpoint, lines: Mutex::default() };
+        if let Some(old) = self.direct.lock().unwrap().replace(Arc::new(direct)) {
+            old.close();
+        }
+        Ok(())
+    }
+    /// The same for a program that must not wait. It has an endpoint with this id and `endpoint_key`, gives each frame of
+    /// another device to `reply_to_device`, and does `start_sync_device` in parts, with `rpc::Later`.
+    pub fn start_direct_later(&self, id: &str, label: &str) -> Result<()> {
+        self.begin_direct(id, None, label)
+    }
+    /// What the endpoint `peer` gets for a frame. It has to be the one that sent it, by its key.
+    pub fn reply_to_device(&self, peer: &str, frame: &[u8]) -> Result<Vec<u8>> {
+        // A stream may stay open for longer than this.
+        ensure!(self.is_direct(), "this device is not connected directly");
+        // `answer` needs nothing that lives longer than this call.
+        reply_to(frame, Some(peer), &|c| self.answer(c).map(Reply::Value)).map(|(answer, _)| answer)
+    }
+    /// As `start_sync`, but with another device.
+    pub fn start_sync_device(&self, id: &str, dbs: &[&str]) -> Result<SyncRun> {
+        let line = self.line_to_device(id)?;
+        self.start(Other::Device(line), dbs)
+    }
+    pub(super) fn line_to_device(&self, id: &str) -> Result<Arc<Line>> {
+        let direct = self.direct.lock().unwrap().clone().context("this device is not connected directly")?;
+        // Whom it does not know it does not let in either.
+        self.key_of(id)?.context("this device is not known in the tenant")?;
+        Ok(direct.line(id))
+    }
     /// Nobody can connect any more, and what is running breaks off.
     pub fn stop_direct(&self) {
         if let Some(d) = self.direct.lock().unwrap().take() {
@@ -79,7 +108,7 @@ impl App {
     /// Other devices of the tenant that can be reached, as far as this one knows by its last sync.
     pub fn devices(&self) -> Result<Vec<Device>> {
         let (me, near) = match &*self.direct.lock().unwrap() {
-            Some(d) => (Some(d.endpoint.id().to_lowercase()), d.endpoint.nearby()),
+            Some(d) => (Some(d.id.clone()), d.endpoint.as_ref().map_or_else(Vec::new, |e| e.nearby())),
             None => (None, vec![]),
         };
         let d = self.tenant.directory()?;
@@ -103,10 +132,7 @@ impl App {
     /// As `sync_with`, but with another device. Databases that it does not have, or may not
     /// give away, are left out.
     pub fn sync_device(&self, id: &str, dbs: &[&str], tell: &(dyn Fn(SyncProgress) + Sync)) -> Result<Synced> {
-        let direct = self.direct.lock().unwrap().clone().context("this device is not connected directly")?;
-        // Whom it does not know it does not let in either.
-        self.key_of(id)?.context("this device is not known in the tenant")?;
-        self.run_sync(Other::Device(direct.line(id)), dbs, tell)
+        self.run_sync(Other::Device(self.line_to_device(id)?), dbs, tell)
     }
     /// The signing key of the device with this endpoint. None if it does not belong here.
     fn key_of(&self, endpoint: &str) -> Result<Option<String>> {
@@ -163,12 +189,18 @@ impl App {
 impl Direct {
     fn line(&self, id: &str) -> Arc<Line> {
         let id = id.to_lowercase();
-        let new = || Arc::new(Line::new(self.endpoint.clone(), &format!("iroh:{id}")));
+        let address = format!("iroh:{id}");
+        let new = || {
+            Arc::new(match &self.endpoint {
+                Some(e) => Line::new(e.clone(), &address),
+                None => Line::without_endpoint(&address),
+            })
+        };
         self.lines.lock().unwrap().entry(id.clone()).or_insert_with(new).clone()
     }
     fn close(&self) {
         self.lines.lock().unwrap().drain().for_each(|(_, l)| l.close());
-        self.endpoint.close();
+        self.endpoint.iter().for_each(|e| e.close());
     }
 }
 impl Drop for App {

@@ -2,6 +2,7 @@
 //! TypeScript implementation (entry layout v1, sync-v5, SQLite store schema v1).
 pub mod access;
 pub mod activity;
+pub mod admin_parts;
 pub mod admins;
 pub mod admissions;
 pub mod app;
@@ -32,6 +33,7 @@ pub mod feed;
 pub mod fields;
 pub mod files;
 pub mod filing;
+mod foreign;
 pub mod framing;
 mod from_device;
 pub mod fulltext;
@@ -72,7 +74,6 @@ pub mod receipt;
 pub mod recovery;
 pub mod rescue;
 pub mod rights;
-#[cfg(not(target_family = "wasm"))]
 pub mod rpc;
 pub mod schema;
 pub mod sealed;

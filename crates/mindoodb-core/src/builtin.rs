@@ -89,12 +89,15 @@ pub fn refuse(w: &Write) -> Option<&'static str> {
 
 /// `username_hash` from the decrypted first entry of a document.
 pub fn username_hash(first: &[u8]) -> Result<Option<String>> {
-    let mut am = AutoCommit::new();
-    am.load_incremental(first)?;
-    let hash = match am.get(ROOT, "username_hash")? {
-        Some((Value::Object(ObjType::Text), id)) => Some(am.text(&id)?),
-        Some((v, _)) => v.as_str().map(String::from),
-        None => None,
-    };
+    let hash = crate::foreign::guarded(|| {
+        let mut am = AutoCommit::new();
+        crate::foreign::check_record(first)?;
+        am.load_incremental(first)?;
+        Ok(match am.get(ROOT, "username_hash")? {
+            Some((Value::Object(ObjType::Text), id)) => Some(am.text(&id)?),
+            Some((v, _)) => v.as_str().map(String::from),
+            None => None,
+        })
+    })?;
     Ok(hash.filter(|h| !h.is_empty()))
 }

@@ -38,10 +38,6 @@ mod here {
         let all = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
         Ok(all.into_iter().filter_map(|e| e.file_name().into_string().ok()).collect())
     }
-    /// Whether a new file for something that can be built again may be made.
-    pub fn has_room() -> Result<bool> {
-        Ok(true)
-    }
     /// All of a small file.
     pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
         if_there(std::fs::read(path).map(Some))
@@ -84,16 +80,13 @@ mod here {
     /// The files of this program: only one can have the pool open.
     pub trait Pool {
         fn names(&self) -> Result<Vec<String>>;
+        fn has(&self, name: &str) -> bool;
         fn delete(&self, name: &str) -> Result<()>;
-        /// So many more files can be made. More need time, which opening a database does not have.
-        fn free(&self) -> Result<usize>;
     }
     thread_local! {
         static POOL: RefCell<Option<Box<dyn Pool>>> = const { RefCell::new(None) };
         static LOCKED: RefCell<HashSet<String>> = RefCell::default();
     }
-    /// Entries that are not anywhere else come first: caches leave so many files to them.
-    const FOR_STORES: usize = 32;
 
     pub fn use_pool(pool: impl Pool + 'static) {
         POOL.with(|p| *p.borrow_mut() = Some(Box::new(pool)));
@@ -110,7 +103,7 @@ mod here {
     }
     pub fn exists(path: &Path) -> bool {
         let name = name(path);
-        pool(|p| p.names()).is_ok_and(|all| all.contains(&name))
+        pool(|p| Ok(p.has(&name))).unwrap_or(false)
     }
     pub fn has_dir(path: &Path) -> bool {
         below(path).is_ok_and(|all| !all.is_empty())
@@ -131,9 +124,6 @@ mod here {
     pub fn names(dir: &Path) -> Result<Vec<String>> {
         let first = |n: &String| n.split('/').next().map(String::from);
         Ok(below(dir)?.iter().filter_map(first).collect::<BTreeSet<_>>().into_iter().collect())
-    }
-    pub fn has_room() -> Result<bool> {
-        Ok(pool(|p| p.free())? > FOR_STORES)
     }
     /// The pool only has room for databases, so a small file is one with a single value.
     fn small(path: &Path) -> Result<rusqlite::Connection> {
@@ -168,6 +158,6 @@ mod here {
         Ok(LOCKED.with(|l| l.borrow_mut().insert(name.clone())).then(|| Lock(name)))
     }
 }
-pub(crate) use here::{delete, delete_dir, exists, has_dir, has_room, lock, make_dir, names, read, replace, replace_durably, Lock};
+pub(crate) use here::{delete, delete_dir, exists, has_dir, lock, make_dir, names, read, replace, replace_durably, Lock};
 #[cfg(target_family = "wasm")]
 pub use here::{use_pool, Pool};

@@ -4,7 +4,7 @@ use crate::crypto::{b64, unb64};
 use crate::entry::{Entry, EntryMeta};
 use crate::lock::Mutex;
 use crate::store::{Cursor, ScanFilter, Store};
-use crate::transfer::Peer;
+use crate::transfer::{head_of, Peer};
 use anyhow::{bail, ensure, Context, Result};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -84,13 +84,17 @@ pub(crate) fn read<T: DeserializeOwned>(mut v: Value) -> Result<T> {
 
 /// Answers a call for a store of the database `db`, see `answer_for_store`.
 pub fn answer(method: &str, args: &[Value], db: &str, store: &Mutex<Store>, to: &dyn Peer, methods: &[&str]) -> Result<Value> {
+    // A draft is nobody else's business.
+    store.identity()?;
+    answer_here(method, args, db, store, to, methods)
+}
+/// The same for whoever may see drafts, too.
+pub(crate) fn answer_here(method: &str, args: &[Value], db: &str, store: &Mutex<Store>, to: &dyn Peer, methods: &[&str]) -> Result<Value> {
     let name = method.strip_prefix("store.").unwrap_or(method);
     ensure!(STORE_METHODS.contains(&name) && methods.contains(&name), "Iroh store method {method} is not allowed");
     let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
     let ids = |i: usize| read::<Option<Vec<String>>>(arg(i)).map(Option::unwrap_or_default);
     let text = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default();
-    // A draft is nobody else's business; `head` refuses it.
-    store.head()?;
     let new = |f: ScanFilter, known: Vec<String>| {
         let known: HashSet<String> = known.into_iter().collect();
         let (mut out, mut cursor) = (vec![], None);
@@ -108,8 +112,8 @@ pub fn answer(method: &str, args: &[Value], db: &str, store: &Mutex<Store>, to: 
         Ok::<_, anyhow::Error>(json!({ "docId": id, "snapshotEntryId": p.snapshot, "entryIdsToApply": p.apply }))
     };
     Ok(match name {
-        "getIdBloomSummary" => serde_json::to_value(store.bloom()?)?,
-        "getStoreHead" => serde_json::to_value(store.head()?)?,
+        "getIdBloomSummary" => serde_json::to_value(store.lock().unwrap().bloom()?)?,
+        "getStoreHead" => serde_json::to_value(head_of(&store.lock().unwrap())?)?,
         "scanEntriesSince" => {
             let (cursor, f) = (read::<Option<Cursor>>(arg(0))?, arg(2));
             let filter = ScanFilter {
@@ -125,7 +129,7 @@ pub fn answer(method: &str, args: &[Value], db: &str, store: &Mutex<Store>, to: 
         }
         "hasEntries" => {
             let asked = ids(0)?;
-            let here = store.has(&asked)?;
+            let here = store.lock().unwrap().present(&asked)?;
             json!(asked.into_iter().filter(|id| here.contains(id)).collect::<Vec<_>>())
         }
         "findNewEntries" => new(ScanFilter::default(), ids(0)?)?,
@@ -135,7 +139,7 @@ pub fn answer(method: &str, args: &[Value], db: &str, store: &Mutex<Store>, to: 
             new(ScanFilter { entry_types: vec![text(0).into()], created_from: from, created_until: until, ..Default::default() }, vec![])?
         }
         "getEntries" => {
-            let found = store.by_id(&ids(0)?)?;
+            let found = store.lock().unwrap().get(&ids(0)?)?;
             Value::Array(found.iter().map(entry_json).collect::<Result<_>>()?)
         }
         "getEntryMetadata" => match store.lock().unwrap().get_meta(text(0))? {

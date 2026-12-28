@@ -132,6 +132,11 @@ impl PrivateUserId {
         let encryption = unlock_key(&self.user_encryption_key_pair.private_key, password, ENCRYPTION).context("encryption key")?;
         Identity::from_pkcs8(&self.username, &self.user_signing_key_pair.public_key, &signing, &encryption)
     }
+    /// An open identity, encrypted with this password.
+    pub(crate) fn of(who: &Identity, password: &str) -> Result<Self> {
+        let encryption = OpenPair { public_key: who.encryption_public_pem()?, private: who.encryption_pkcs8()? };
+        Self::from_pairs(&who.username, &OpenPair::from_seed(&who.signing_seed())?, &encryption, password)
+    }
     /// Adds the keys of the person if they are missing.
     pub fn ensure_user_key(&mut self, password: &str) -> Result<()> {
         if self.user_key_pair.is_none() {

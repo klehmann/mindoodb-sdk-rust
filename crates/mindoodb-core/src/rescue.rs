@@ -9,6 +9,7 @@ use crate::crypto::{MIN_PBKDF2_ITERATIONS, PBKDF2_ITERATIONS};
 use crate::shamir;
 use crate::user::{OpenPair, PrivateUserId};
 use anyhow::{anyhow, ensure, Result};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
@@ -191,12 +192,38 @@ pub fn clean_password(password: &str) -> String {
 }
 /// The package in whatever was pasted or scanned.
 pub fn find_package(text: &str) -> Option<&str> {
-    text.match_indices(PREFIX).find_map(|(at, _)| {
+    find_text(PREFIX, text)
+}
+fn find_text<'a>(prefix: &str, text: &'a str) -> Option<&'a str> {
+    text.match_indices(prefix).find_map(|(at, _)| {
         let rest = &text[at..];
         let more = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-        let end = rest[PREFIX.len()..].find(|c| !more(c)).map_or(rest.len(), |n| n + PREFIX.len());
-        (end > PREFIX.len()).then(|| &rest[..end])
+        let end = rest[prefix.len()..].find(|c| !more(c)).map_or(rest.len(), |n| n + prefix.len());
+        (end > prefix.len()).then(|| &rest[..end])
     })
+}
+/// Something as text that only a password opens. `prefix` says what it is.
+pub(crate) fn lock_text(prefix: &str, context: &[u8], what: &impl Serialize, password: &str) -> Result<String> {
+    let (salt, iv) = (random::<16>(), random::<12>());
+    let key = derive_key(password, &salt, PBKDF2_ITERATIONS);
+    let data = aes_seal_with(&key, &iv, &serde_json::to_vec(what)?, context)?;
+    Ok(format!("{prefix}{}", b64url(&[&salt[..], &iv, &PBKDF2_ITERATIONS.to_be_bytes(), &data].concat())))
+}
+pub(crate) fn unlock_text<T: DeserializeOwned>(prefix: &str, context: &[u8], text: &str, password: &str) -> Result<T, RecoveryError> {
+    let damaged = || RecoveryError::new(Problem::Malformed, "The recovery package is damaged.");
+    let found = find_text(prefix, text).ok_or_else(|| RecoveryError::new(Problem::Malformed, "This is not a recovery package."))?;
+    let bytes = unb64url(&found[prefix.len()..]).map_err(|_| damaged())?;
+    let (salt, rest) = bytes.split_first_chunk::<16>().ok_or_else(damaged)?;
+    let (iv, rest) = rest.split_first_chunk::<12>().ok_or_else(damaged)?;
+    let (iterations, data) = rest.split_first_chunk::<4>().ok_or_else(damaged)?;
+    let iterations = u32::from_be_bytes(*iterations);
+    if data.len() < 16 || !(MIN_PBKDF2_ITERATIONS..=10_000_000).contains(&iterations) {
+        return Err(damaged());
+    }
+    let key = derive_key(password, salt, iterations);
+    let wrong = |_| RecoveryError::new(Problem::WrongPassword, "The password does not open this package.");
+    let plain = aes_open_with(&key, iv, data, context).map_err(wrong)?;
+    serde_json::from_slice(&plain).map_err(|_| damaged())
 }
 
 impl HelperPackage {
@@ -206,30 +233,14 @@ impl HelperPackage {
     pub fn lock(&self, password: &str) -> Result<String> {
         let password = clean_password(password);
         ensure!(password.len() >= 8, "The package password is too short.");
-        let (salt, iv) = (random::<16>(), random::<12>());
-        let key = derive_key(&password, &salt, PBKDF2_ITERATIONS);
-        let data = aes_seal_with(&key, &iv, &serde_json::to_vec(self)?, PACKAGE)?;
-        Ok(format!("{PREFIX}{}", b64url(&[&salt[..], &iv, &PBKDF2_ITERATIONS.to_be_bytes(), &data].concat())))
+        lock_text(PREFIX, PACKAGE, self, &password)
     }
     pub fn unlock(text: &str, password: &str) -> Result<Self, RecoveryError> {
-        let damaged = || RecoveryError::new(Problem::Malformed, "The recovery package is damaged.");
-        let found = find_package(text).ok_or_else(|| RecoveryError::new(Problem::Malformed, "This is not a recovery package."))?;
-        let bytes = unb64url(&found[PREFIX.len()..]).map_err(|_| damaged())?;
-        let (salt, rest) = bytes.split_first_chunk::<16>().ok_or_else(damaged)?;
-        let (iv, rest) = rest.split_first_chunk::<12>().ok_or_else(damaged)?;
-        let (iterations, data) = rest.split_first_chunk::<4>().ok_or_else(damaged)?;
-        let iterations = u32::from_be_bytes(*iterations);
-        if data.len() < 16 || !(MIN_PBKDF2_ITERATIONS..=10_000_000).contains(&iterations) {
-            return Err(damaged());
-        }
-        let key = derive_key(&clean_password(password), salt, iterations);
-        let wrong = |_| RecoveryError::new(Problem::WrongPassword, "The password does not open this package.");
-        let plain = aes_open_with(&key, iv, data, PACKAGE).map_err(wrong)?;
-        let read: Self = serde_json::from_slice(&plain).map_err(|_| damaged())?;
+        let read: Self = unlock_text(PREFIX, PACKAGE, text, &clean_password(password))?;
         if read.v == 1 && read.kind == KIND {
             Ok(read)
         } else {
-            Err(damaged())
+            Err(RecoveryError::new(Problem::Malformed, "The recovery package is damaged."))
         }
     }
 }

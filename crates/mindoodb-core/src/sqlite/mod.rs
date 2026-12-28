@@ -152,7 +152,6 @@ impl CacheFile {
         if let Some(dir) = path.parent() {
             disk::make_dir(dir)?;
         }
-        ensure!(disk::has_room()? || disk::exists(path), "there is no room for {}", path.display());
         let Some(lock) = Self::lock(path)? else { return Ok(None) };
         let db = open(path, Some(key))?;
         db.execute_batch(&format!(

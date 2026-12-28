@@ -7,7 +7,9 @@ use crate::entry::{Entry, EntryMeta};
 use crate::personal::Access;
 use crate::store::Cursor;
 use crate::tenant::Kind;
-use crate::transfer::{Ack, Class, Head, Options, Outcome, Peer, Rejected, Scan, WithoutPurged, PURGE_REQUEST_PREFIX};
+use crate::transfer::{
+    put_verified, verified, Ack, Class, Head, Options, Outcome, Peer, Rejected, Scan, WithoutPurged, PURGE_REQUEST_PREFIX,
+};
 use crate::trust::{DIRECTORY_DB, HEAD};
 use crate::{now_ms, rights};
 use anyhow::Result;
@@ -143,8 +145,15 @@ impl Db<'_> {
         Ok(out)
     }
     /// Takes entries that came another way, from somebody who checked them, as from a server.
-    pub fn take_entries(&self, kind: Kind, entries: Vec<Entry>) -> Result<Ack> {
+    /// In a draft it is what the draft had when somebody else kept it.
+    pub fn take_entries(&self, kind: Kind, mut entries: Vec<Entry>) -> Result<Ack> {
         let store = self.peer(kind)?;
+        if self.draft.is_some() {
+            let purged = self.tenant.purged_docs(&self.id)?;
+            entries.retain(|e| !purged.contains(&e.meta.doc_id));
+            let checked = verified(entries);
+            return put_verified(&mut store.lock().unwrap(), checked);
+        }
         let ack = WithoutPurged { to: &*store, purged: self.all_purged()? }.put(entries)?;
         self.after_pull(kind)?;
         Ok(ack)

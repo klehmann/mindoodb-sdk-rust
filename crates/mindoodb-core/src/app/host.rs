@@ -4,7 +4,7 @@
 use super::directory::Writing;
 use super::person::{reader, Sealing};
 use super::{others, App, Other, SyncRun, Synced, STEPS};
-use crate::asked::{answer, plain, STORE_METHODS};
+use crate::asked::{answer_here, plain, STORE_METHODS};
 use crate::crypto::{b64, random, unb64, EncryptedPrivateKey, Identity};
 use crate::db::{none_if_gone, NewDoc};
 use crate::entry::Entry;
@@ -12,13 +12,34 @@ use crate::framing::{put_chunk, put_json, Reader as Chunks};
 use crate::keys::{KeyBag, Version, WrappingKey};
 use crate::lock::Mutex;
 use crate::person::{Half, Held};
-use crate::tenant::Kind;
+use crate::rpc::{connects_later, Line};
+use crate::tenant::{Kind, SharedStore};
 use crate::user::{KeyPair, PrivateUserId};
 use crate::Tenant;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::Path;
+use std::sync::Arc;
+
+/// Whom to sync a database with.
+pub enum With<'a> {
+    /// The address.
+    Server(&'a str),
+    /// Not as the person here. JSON with `username`, `signingPublicKey` as PEM, and `signingKey` and `encryptionKey` as PKCS#8 in
+    /// base64. Without the last one it is that of the person here.
+    ServerAs(&'a str, &'a str),
+    /// The id of its endpoint.
+    Device(&'a str),
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct As {
+    username: String,
+    signing_public_key: String,
+    signing_key: String,
+    encryption_key: Option<String>,
+}
 
 /// PEM, and PKCS#8 as base64
 #[derive(Deserialize)]
@@ -138,15 +159,13 @@ impl App {
             tenant: others::opened(tenant),
             dir: dir.into(),
             account: Mutex::new(account),
-            admin: None,
+            admin: Mutex::new(super::AdminState::Closed),
             is_guest: true,
             saved: Mutex::default(),
             syncing: Mutex::default(),
             stop: Default::default(),
             unsettled: Default::default(),
-            #[cfg(not(target_family = "wasm"))]
             direct: Mutex::default(),
-            #[cfg(not(target_family = "wasm"))]
             known: Mutex::default(),
         })
     }
@@ -169,9 +188,12 @@ impl App {
 
     // ---- entries
 
+    fn entries_of(&self, db: &str, files: bool) -> Result<SharedStore> {
+        super::draft::entries(&self.tenant, db, kind(files))
+    }
     /// All of them, or those of one document, without their content.
     pub fn entry_metas(&self, db: &str, files: bool, doc: Option<&str>) -> Result<Value> {
-        let store = self.tenant.store(db, kind(files))?;
+        let store = self.entries_of(db, files)?;
         let store = store.lock().unwrap();
         let found = match doc {
             Some(doc) => store.doc_metas(doc)?,
@@ -180,12 +202,12 @@ impl App {
         Ok(serde_json::to_value(found)?)
     }
     pub fn entry_ids(&self, db: &str, files: bool) -> Result<Vec<String>> {
-        self.tenant.store(db, kind(files))?.lock().unwrap().all_ids()
+        self.entries_of(db, files)?.lock().unwrap().all_ids()
     }
     /// For each one its metadata as JSON and its content, both with their length in front.
     pub fn entries(&self, db: &str, files: bool, ids: &[String]) -> Result<Vec<u8>> {
         let mut out = vec![];
-        for e in self.tenant.store(db, kind(files))?.lock().unwrap().get(ids)? {
+        for e in self.entries_of(db, files)?.lock().unwrap().get(ids)? {
             put_json(&mut out, &e.meta)?;
             put_chunk(&mut out, &e.data);
         }
@@ -195,6 +217,24 @@ impl App {
     pub fn take_entries(&self, db: &str, files: bool, entries: &[u8]) -> Result<u32> {
         Ok(self.db(db)?.take_entries(kind(files), unpack(entries)?)?.rejected.len() as u32)
     }
+    /// Reads chunks of a file that the app has from somebody else and that do not stay here, see `Db::read_chunks`.
+    pub fn read_chunks(&self, db: &str, id: &str, file: &str, entries: &[u8]) -> Result<Vec<u8>> {
+        let db = self.db(db)?;
+        db.read_chunks(&db.get(id)?, file, unpack(entries)?)
+    }
+    /// A program that kept its entries itself before gives them to `take_entries` once, and its drafts here.
+    /// `info` is one of those that `drafts` lists.
+    pub fn take_draft(&self, info: &str) -> Result<()> {
+        self.tenant.take_draft(&serde_json::from_str(info).context("this is no draft")?)
+    }
+    /// How far it is with that, in its own words. Notes `place` first, if there is one. Whatever deletes the
+    /// tenant deletes the notes.
+    pub fn taken(&self, what: &str, place: Option<&str>) -> Result<Option<String>> {
+        let (store, key) = (self.tenant.store(crate::trust::DIRECTORY_DB, Kind::Docs)?, format!("taken:{what}"));
+        let mut store = store.lock().unwrap();
+        place.map_or(Ok(()), |p| store.set_meta(&key, p))?;
+        store.meta(&key)
+    }
     /// What another device may ask of a store, with the names and arguments of `STORE_METHODS`, for a
     /// client that has the connection itself. Bytes are base64 here. Entries go through `entries` and
     /// `take_entries`, receipts through `take_receipts`.
@@ -202,8 +242,8 @@ impl App {
         const ELSEWHERE: [&str; 3] = ["getEntries", "putEntries", "applyWitnessReceipts"];
         let allowed: Vec<&str> = STORE_METHODS.into_iter().filter(|m| !ELSEWHERE.contains(m)).collect();
         let args: Vec<Value> = serde_json::from_str(args).context("the arguments are not valid")?;
-        let store = self.tenant.store(db, kind(files))?;
-        let mut out = answer(method, &args, db, &store, &*store, &allowed)?;
+        let store = self.entries_of(db, files)?;
+        let mut out = answer_here(method, &args, db, &store, &*store, &allowed)?;
         plain(&mut out);
         Ok(out.to_string())
     }
@@ -231,19 +271,32 @@ impl App {
     }
     /// The entries that no server has accepted yet, as far as is known here.
     pub fn waiting_ids(&self, db: &str, files: bool) -> Result<Vec<String>> {
-        let all = self.tenant.store(db, kind(files))?.lock().unwrap().scan(None, usize::MAX)?.0;
+        let all = self.entries_of(db, files)?.lock().unwrap().scan(None, usize::MAX)?.0;
         Ok(all.into_iter().filter(|m| m.received_at.is_none()).map(|m| m.id).collect())
     }
     /// What servers said about entries that are here already. `metas` as `entry_metas` gives them.
     pub fn take_receipts(&self, db: &str, files: bool, metas: &str) -> Result<()> {
-        self.tenant.store(db, kind(files))?.lock().unwrap().apply_receipts(&serde_json::from_str::<Vec<_>>(metas)?)
+        self.entries_of(db, files)?.lock().unwrap().apply_receipts(&serde_json::from_str::<Vec<_>>(metas)?)
     }
-    /// One database with one server, only the parts from `first` to `last`. Then `sync_part`.
-    pub fn start_sync_of(&self, url: &str, db: &str, first: Part, last: Part) -> SyncRun {
+    /// One database with one other, only the parts from `first` to `last`. Then `sync_part`.
+    pub fn start_sync_of(&self, with: With, db: &str, first: Part, last: Part) -> Result<SyncRun> {
         let step = |p: Part| usize::from(p.files) * 2 + usize::from(p.sending);
-        let (asked, to) = (vec![db.to_string()], Other::Server(url.trim_end_matches('/').into()));
+        let to = match with {
+            With::Server(url) => Other::Server(url.trim_end_matches('/').into(), None),
+            With::ServerAs(url, who) => {
+                let who: As = serde_json::from_str(who).context("this is nobody")?;
+                let mine = || Ok(b64(&self.tenant.who.encryption_pkcs8()?));
+                let encryption = who.encryption_key.map_or_else(mine, anyhow::Ok)?;
+                let who = Identity::from_pkcs8(&who.username, &who.signing_public_key, &unb64(&who.signing_key)?, &unb64(&encryption)?)?;
+                Other::Server(url.trim_end_matches('/').into(), Some(Box::new(who)))
+            }
+            // Whom to trust is up to the program.
+            With::Device(id) if connects_later() => Other::Device(Arc::new(Line::without_endpoint(&format!("iroh:{id}")))),
+            With::Device(id) => Other::Device(self.line_to_device(id)?),
+        };
+        let asked = vec![db.to_string()];
         debug_assert!(step(last) < STEPS);
-        SyncRun {
+        Ok(SyncRun {
             to,
             dbs: asked.clone(),
             asked,
@@ -254,7 +307,8 @@ impl App {
             until: step(last) + 1,
             closed: None,
             known: None,
-        }
+            refusals: Some(Arc::default()),
+        })
     }
 
     /// The documents that changed after a place, without their fields. See `changes_since`.

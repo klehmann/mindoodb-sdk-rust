@@ -5,7 +5,7 @@ use crate::crypto::random;
 use anyhow::{ensure, Result};
 
 /// With the reduction polynomial of AES. Takes the same time for all values.
-fn mul(mut a: u8, mut b: u8) -> u8 {
+pub(crate) fn mul(mut a: u8, mut b: u8) -> u8 {
     let mut out = 0;
     for _ in 0..8 {
         out ^= a & (b & 1).wrapping_neg();

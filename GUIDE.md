@@ -158,6 +158,77 @@ a new device. A device that never connects again keeps what it has.
 Everybody who was let in with one of these packages may do that, and so may whoever founded the tenant. An administrator with another
 program can let somebody in without this right. Then `can_add_devices` is false, and the device needs the administrator, as follows.
 
+### An administrator with more than one device
+
+Whoever founds the tenant has the administrator's key, and only on that device. If it is lost, nobody can let people in any more, and if it
+is stolen, the thief is administrator. With a second device you can do better: `share` splits the key, so that each device has a part and
+**any two of them open it together**. It also returns a sheet to print, which stands in for the second device. Call it once, after the
+second device was added:
+
+```rust
+let sheet = phone.admin_key().share()?;
+print_page(&sheet.code);   // best as a QR code. Nobody can show it again
+```
+
+From then on, whatever only an administrator can do fails until the key is open. The app asks for it, with a reason, and it is open for
+five minutes once the person has agreed on another device:
+
+```rust
+if tablet.admin_key().state()?.access == AdminAccess::Locked {
+    tablet.admin_key().ask("Let Ben in")?;
+    tablet.sync(&[])?;
+}
+
+// On the phone, after a sync. Show the reason, and let the person decide:
+for request in phone.admin_key().requests()? {
+    phone.admin_key().answer(&request, user_confirmed(&request.device, &request.reason))?;
+}
+phone.sync(&[])?;
+
+// On the tablet, after a sync:
+if tablet.admin_key().state()?.access == AdminAccess::Open {
+    tablet.administration().add_to_group("Editors", &["Ben Miller/Acme"])?;
+}
+```
+
+- **Without the other device**, `admin_key.open` takes the code of the sheet. Alone it opens nothing: it needs a device of the person.
+- **A device that is added while the key is open** gets a part too. Otherwise open the key and call `share` again, with a new sheet.
+- **After a device was lost**, open the key, remove the device, and call `share` again. All earlier parts and sheets are worthless then.
+- `is_admin` stays true while the key is locked.
+
+### When all devices are lost
+
+What a person has is encrypted with keys that only their devices have, so nobody can bring them back afterwards, not even the
+administrator. A second device is the best protection. These two work without one, and the person has to choose them in time.
+
+**People they trust.** Any two of them together bring the person back. They could also act as the person if they agreed to, so it should be
+people who would not:
+
+```rust
+anna.recovery().set_contacts(&["Ben Miller/Acme", "Cleo Jones/Acme", "Dora Lee/Acme"])?;
+```
+
+When Anna has lost her phone, she calls two of them. Each makes a text to send her and a password to tell her on the phone, and her new
+device takes both:
+
+```rust
+// Ben, and Cleo the same way:
+let help = ben.recovery().help("Anna Smith/Acme")?;
+
+// Anna:
+let help = [Help { text: text_of_ben, password: password_of_ben }, Help { text: text_of_cleo, password: password_of_cleo }];
+let back = Tenant::recover(&directory, &password, "Anna's new phone", &help, None)?;
+```
+
+She has all her data again, and what the two gave her is worthless from then on. If `recover` returns nothing, the server wants to be left
+alone for a moment: go on with `Tenant::enter`.
+
+**A sheet of paper** with a password that only the person knows. `recovery.create_sheet(password)` returns the text to print, and
+`Tenant::recover` takes it as the only `help`. It works more than once, and a new sheet makes the earlier one worthless.
+
+`recovery.protection()` says what a person has of all this, which is a good reason to remind them: `is_protected` is false as long as losing
+this device would lose everything. The administrator's key is not part of it. That is what the sheet of `admin_key.share` is for.
+
 ### Without a link, or with the administrator's help
 
 The text of `request_to_join` works for other people too: the administrator reads it with `read_request` and decides about it as in step 3
@@ -265,7 +336,7 @@ If the connection breaks or the app is closed, nothing is lost: the next sync go
 ### Without a server, from device to device
 
 Devices of a tenant can also sync with each other: in the same Wi-Fi without any internet, and over the internet by a direct
-connection. Nobody has to type an address. The devices have to know each other from one earlier sync with the server; after that they
+connection. A browser can only do the second. Nobody has to type an address. The devices have to know each other from one earlier sync with the server; after that they
 do not need it any more.
 
 ```rust
@@ -1037,8 +1108,8 @@ team.delete_database("films", false)?;                                  // true:
 team.delete_from_device(false)?;                                        // true: anyway
 ```
 
-Afterwards the device has to join again, as a new one. This fails, too, if there are unsent changes. It also fails on the device that founded
-the tenant, because only that one has the administrator's keys: without them nobody can let others in any more. `anyway` deletes it all the
-same. Your own files in the directory stay.
+Afterwards the device has to join again, as a new one. This fails, too, if there are unsent changes. It also fails on a device
+that alone has the administrator's key, as the one that founded the tenant until `admin_key.share` was called: without the key nobody can let
+others in any more. `anyway` deletes it all the same. Your own files in the directory stay.
 
 If nobody knows the password any more, `Tenant::delete` takes the directory and needs none. It does not ask about unsent changes.

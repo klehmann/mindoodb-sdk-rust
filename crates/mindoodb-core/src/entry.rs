@@ -233,9 +233,15 @@ impl EntryMeta {
         self.extra.get("receiptScheme").and_then(Value::as_str)
     }
 
+    /// Written since there are witnesses. `entryVersion` says so, but it is not signed, and
+    /// whoever passes an entry on could take it off. The signature of the metadata came later
+    /// than `entryVersion`: every genuine entry that has one has the other.
+    pub fn is_versioned(&self) -> bool {
+        self.metadata_signature.is_some() || self.extra.get("entryVersion").is_some_and(|v| !v.is_null())
+    }
     /// Written by a witness-aware client but not yet accepted by a server.
     pub fn is_provisional(&self) -> bool {
-        self.received_at.is_none() && self.extra.get("entryVersion").is_some_and(|v| !v.is_null())
+        self.received_at.is_none() && self.is_versioned()
     }
 
     /// The time an entry is ordered and judged at: the witness time, `now` while

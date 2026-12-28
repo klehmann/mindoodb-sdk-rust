@@ -264,8 +264,8 @@ impl<'a> ActivityIndex<'a> {
                     && e.actor_key == m.created_by_public_key
                     && !e.is_business()
                     && (e.verb == verb || (e.verb == "create" && verb == "edit"))
-                    && t <= e.last_time + self.session_gap_ms
-                    && t >= e.first_time - self.session_gap_ms
+                    && t <= e.last_time.saturating_add(self.session_gap_ms)
+                    && t >= e.first_time.saturating_sub(self.session_gap_ms)
             };
             let open = near.iter().filter_map(|id| events.get(id)).filter(fits).max_by_key(|e| e.last_time);
             let id = open.map_or_else(|| format!("{}|{}", self.key, m.id), |e| e.id.clone());

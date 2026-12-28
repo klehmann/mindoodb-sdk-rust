@@ -401,7 +401,8 @@ impl Backend for SqliteBackend {
         let time = match until.map(|u| u.basis) {
             Some(TimeBasis::Trusted) => {
                 "coalesce(json_extract(metadata_json, '$.receivedAt'),
-                          iif(json_extract(metadata_json, '$.entryVersion') IS NULL, created_at, ?3))"
+                          iif(coalesce(json_extract(metadata_json, '$.entryVersion'), json_extract(metadata_json, '$.metadataSignature')) IS NULL,
+                              created_at, ?3))"
             }
             _ => "iif(?3 IS NULL, NULL, created_at)",
         };

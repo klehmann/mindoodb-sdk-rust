@@ -5,7 +5,6 @@
 //! and out of sight for servers. It says what the writing program claims, no more.
 use crate::value::utf16_len;
 use anyhow::{ensure, Result};
-use automerge::Change;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -62,7 +61,7 @@ impl Attribution {
         clean(serde_json::from_str::<Value>(message).ok()?.get(MESSAGE_KEY)?)
     }
     pub(crate) fn of(change: &[u8]) -> Option<Self> {
-        Self::decode(Change::from_bytes(change.to_vec()).ok()?.message()?)
+        Self::decode(crate::foreign::change(change).ok()?.message()?)
     }
 }
 

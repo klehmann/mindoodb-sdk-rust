@@ -142,6 +142,13 @@ impl Tenant {
         let known = self.infos()?.lock().unwrap().meta(&format!("{INFO}{id}"))?.is_some();
         Ok(known.then(|| TenantDraft { tenant: self, id: id.into() }))
     }
+    /// One that was begun elsewhere on this device, with its id. Its entries come into its databases.
+    pub fn take_draft(&self, info: &DraftInfo) -> Result<()> {
+        if self.draft(&info.id)?.is_none() {
+            self.save_info(&mut self.infos()?.lock().unwrap(), info)?;
+        }
+        Ok(())
+    }
     /// The newest one. For programs that work with one draft at a time.
     pub fn active_draft(&self) -> Result<Option<TenantDraft<'_>>> {
         Ok(self.drafts()?.pop().map(|i| TenantDraft { tenant: self, id: i.id }))
@@ -221,7 +228,7 @@ impl<'a> TenantDraft<'a> {
         }
         Ok(Db { store: self.store(db_id, Kind::Docs)?, draft: Some(self.id.clone()), ..live })
     }
-    fn store(&self, db_id: &str, kind: Kind) -> Result<SharedStore> {
+    pub(crate) fn store(&self, db_id: &str, kind: Kind) -> Result<SharedStore> {
         self.tenant.draft_store(&self.id, db_id, kind)
     }
     fn databases(&self, only: Option<&str>) -> Result<Vec<String>> {

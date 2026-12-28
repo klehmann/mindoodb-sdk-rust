@@ -234,7 +234,7 @@ impl Db<'_> {
         let keys = self.ring_for(&metas)?;
         for n in g.nodes.iter_mut().filter(|n| n.entry.is_replay()) {
             let change = self.read(&keys, &n.entry).ok().flatten();
-            n.actor = change.and_then(|c| Change::from_bytes(c).ok()).map(|c| c.actor_id().to_string());
+            n.actor = change.and_then(|c| crate::foreign::change(&c).ok()).map(|c| c.actor_id().to_string());
         }
         Ok(g)
     }
@@ -242,6 +242,9 @@ impl Db<'_> {
     /// What a change did. None for a snapshot and for an entry that is not of this
     /// document, does not count or whose document cannot be read back to it.
     pub fn describe(&self, doc_id: &str, entry_id: &str) -> Result<Option<Details>> {
+        crate::foreign::guarded(|| self.read_details(doc_id, entry_id))
+    }
+    fn read_details(&self, doc_id: &str, entry_id: &str) -> Result<Option<Details>> {
         let Some(mut doc) = self.get_at_heads(doc_id, &[entry_id])? else { return Ok(None) };
         let after = doc.am.get_heads();
         let [hash] = after[..] else { return Ok(None) };

@@ -23,6 +23,7 @@
 //! Calls wait for the disk or the network. [`Tenant`] and [`Database`] can be cloned and used from all threads. In
 //! an async program run them where waiting is allowed, such as `tokio::task::spawn_blocking`; what tells about
 //! changes takes a closure, which can wake a task.
+mod admin_key;
 mod administration;
 mod database;
 mod draft;
@@ -31,10 +32,12 @@ mod error;
 mod live;
 mod navigator;
 mod query;
+mod recovery;
 mod tenant;
 mod values;
 mod view;
 
+pub use admin_key::{AdminAccess, AdminKey, AdminKeyRequest, AdminKeySheet, AdminKeyState};
 pub use administration::{Access, AccessRule, Administration, Member, MemberDevice, MemberGroup, Operation};
 pub use database::{
     Attachment, Change, ChangedDocument, ChangedDocuments, Conflict, Copying, Database, Doc, FileWriter, History, Hit, ReadableFile,
@@ -46,6 +49,7 @@ pub use error::{Error, Result};
 pub use live::{Live, Subscription};
 pub use navigator::{Children, MergedList, Navigate, Only, RowMarks, ViewNavigator, ViewUpdate};
 pub use query::{field, Filter, Geo, Near, Query, Sort};
+pub use recovery::{Help, Recovery, RecoveryContacts, RecoveryProtection};
 #[cfg(feature = "direct")]
 pub use tenant::Reach;
 pub use tenant::{Device, JoinRequest, LocalDatabase, OwnDevice, ServerSubscription, Storage, SyncProgress, SyncResult, Tenant};

@@ -9,7 +9,7 @@ use crate::load::{self, Load, Steps};
 use crate::sealed::{self, Block};
 use crate::trust::{Reason, Trust};
 use crate::value::{self, As};
-use crate::{clock, plan, Store};
+use crate::{clock, foreign, plan, Store};
 use anyhow::{anyhow, ensure, Result};
 use automerge::transaction::{CommitOptions, Transactable};
 use automerge::{AutoCommit, Change, ChangeHash, ObjType, ROOT};
@@ -52,7 +52,7 @@ pub struct Document {
     pub snapshot: Option<String>,
     key_id: String,
     /// Automerge hash -> entry id, needed for `dependencyIds`.
-    entry_ids: HashMap<String, String>,
+    pub(crate) entry_ids: HashMap<String, String>,
     /// The entries of the store this copy takes into account, one way or another.
     seen: HashSet<String>,
     /// The newest snapshot's time, and how many entries came after it.
@@ -94,10 +94,6 @@ pub(crate) struct Author<'a> {
     pub who: &'a Identity,
     /// Message of the change; see `attribution.rs`.
     pub message: Option<&'a str>,
-}
-
-fn is_versioned(m: &EntryMeta) -> bool {
-    m.extra.get("entryVersion").is_some_and(|v| !v.is_null())
 }
 
 impl Document {
@@ -192,7 +188,7 @@ impl Document {
             seen,
             since_snapshot: replay().filter(|m| snapshot_at.is_none_or(|t| m.created_at > t)).count(),
             snapshot_at,
-            versioned: metas.iter().any(is_versioned),
+            versioned: metas.iter().any(EntryMeta::is_versioned),
             unwitnessed: metas.iter().any(EntryMeta::is_provisional),
             block,
             next_block: None,
@@ -220,13 +216,12 @@ impl Document {
         let mut doc = Self::empty(doc_id, "", 0);
         doc.load.snapshot(saved);
         doc.load.check(doc_id)?;
-        doc.am = AutoCommit::load(saved)?;
+        doc.am = foreign::load(saved)?;
         Ok(doc)
     }
     /// What `save_after` returned.
     pub(crate) fn add_saved(&mut self, changes: &[u8]) -> Result<()> {
-        self.am.load_incremental(changes)?;
-        Ok(())
+        foreign::add(&mut self.am, changes)
     }
     /// Applies what is new. None if entries it stands for do not count any more, or if
     /// for another reason it has to be read again from the beginning.
@@ -293,12 +288,12 @@ impl Document {
     /// `history.rs`. False if the change made no difference.
     pub(crate) fn step(&mut self, m: &EntryMeta, change: &[u8]) -> Result<bool> {
         let before = self.am.get_heads();
-        self.am.load_incremental(change)?;
+        foreign::add(&mut self.am, change)?;
         if let Some((_, h)) = m.id.rsplit_once('_') {
             self.entry_ids.insert(h.into(), m.id.clone());
         }
         self.seen.insert(m.id.clone());
-        self.versioned |= is_versioned(m);
+        self.versioned |= m.is_versioned();
         self.unwitnessed |= m.is_provisional();
         self.last_modified = m.created_at;
         Ok(before != self.am.get_heads())
@@ -448,7 +443,7 @@ impl Document {
         let now = clock::now();
         let before = self.am.get_heads();
         let older = base.filter(|b| b.len() != before.len() || !before.iter().all(|h| b.contains(h)));
-        let mut fork = older.map(|b| self.am.fork_at(b)).transpose()?;
+        let mut fork = older.map(|b| foreign::fork_at(&mut self.am, b)).transpose()?;
         let am = fork.as_mut().unwrap_or(&mut self.am);
         let done = f(&mut Draft::new(am, files)).and_then(|()| {
             if kind != "doc_create" {
@@ -483,7 +478,7 @@ impl Document {
     }
     /// Takes back changes that could not be stored: nothing may build on them.
     pub(crate) fn back_to(&mut self, heads: &[ChangeHash]) -> Result<()> {
-        self.am = self.am.fork_at(heads)?;
+        self.am = foreign::fork_at(&mut self.am, heads)?;
         Ok(())
     }
 
@@ -645,7 +640,8 @@ fn from_snapshot(
     let Ok(plain) = keys.open(&e.meta.decryption_key_id, &e.data) else { return Ok(None) };
     load.snapshot(&plain);
     load.check(&e.meta.doc_id)?;
-    let am = AutoCommit::load(&plain).ok().filter(|am| stands_for(am.clone(), &e.meta, metas, apply, strict));
+    let am = || Ok(foreign::load(&plain).ok().filter(|am| stands_for(am.clone(), &e.meta, metas, apply, strict)));
+    let am = foreign::guarded(am).ok().flatten();
     if am.is_none() {
         *load = Load::default();
     }

@@ -19,7 +19,7 @@ use crate::lock::Mutex;
 use crate::people::devices;
 use crate::rights::JOIN_REQUESTS_DB;
 use crate::shares::AllShares;
-use crate::{now_ms, Store};
+use crate::{foreign, now_ms, Store};
 use anyhow::{ensure, Context, Result};
 use automerge::{AutoCommit, AutoSerde};
 use serde_json::Value;
@@ -116,6 +116,8 @@ pub struct Directory {
     grants: HashMap<String, Vec<(i64, i64)>>,
     /// Signing key -> [from, to) with the hash of the user it belonged to.
     owners: HashMap<String, Vec<(i64, i64, String)>>,
+    /// Signing key -> since when a grant names it as revoked, with the hash of its user.
+    retired: HashMap<String, Vec<(i64, String)>>,
     /// The part of `grants` that comes from certificates.
     certified: HashMap<String, Vec<(i64, i64)>>,
     pub(crate) certificates: Vec<Certificate>,
@@ -247,6 +249,12 @@ impl Directory {
             let mut spans: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
             add_spans(&mut spans, &revs, granted_keys);
             let hash = revs.iter().rev().find_map(|r| r.data.as_ref()?["username_hash"].as_str()).unwrap_or_default();
+            for r in revs.iter() {
+                let Some(grant) = r.data.as_ref().filter(|v| v["form"] == "useroperation" && v["type"] == "grantaccess") else { continue };
+                for device in devices(grant).iter().filter(|d| d.revoked) {
+                    d.retired.entry(norm(&device.signing_public_key)).or_default().push((r.at, hash.to_string()));
+                }
+            }
             for c in &d.certificates {
                 let valid = certified_spans(&revs, c);
                 if !valid.is_empty() {
@@ -450,13 +458,20 @@ impl Directory {
         let then = spans.filter(|(from, to, _)| *from <= at && (at < *to || *to == HEAD)).max_by_key(|(from, _, _)| *from);
         then.map(|(_, _, hash)| hash.as_str())
     }
+    /// The person who made something with this device, also if they lost it since.
+    pub fn creator_hash_at(&self, pem: &str, at: i64) -> Option<&str> {
+        let key = norm(pem);
+        let spans = self.owners.get(&key).into_iter().flatten().map(|(from, _, hash)| (from, hash));
+        let latest = spans.filter(|(from, _)| **from <= at).max_by_key(|(from, _)| **from);
+        // Granted and revoked at one time, it was theirs at no time. The grant still names it.
+        let retired = || self.retired.get(&key)?.iter().filter(|(from, _)| *from <= at).max_by_key(|(from, _)| *from).map(|(_, hash)| hash);
+        latest.map(|(_, hash)| hash).or_else(retired).map(String::as_str)
+    }
     /// Whether the author of the first entry is the person who signed the second
     /// one, perhaps with another device. The first may have lost the device since.
     pub fn is_same_person(&self, creator: (&str, i64), signer: (&str, i64)) -> bool {
-        let made = self.owners.get(&norm(creator.0)).into_iter().flatten();
-        let made_by = made.filter(|(from, _, _)| *from <= creator.1).max_by_key(|(from, _, _)| *from);
-        match (made_by, self.user_hash_at(signer.0, signer.1)) {
-            (Some(a), Some(b)) => a.2 == b,
+        match (self.creator_hash_at(creator.0, creator.1), self.user_hash_at(signer.0, signer.1)) {
+            (Some(a), Some(b)) => a == b,
             (None, None) => norm(creator.0) == norm(signer.0),
             _ => false,
         }
@@ -511,8 +526,11 @@ impl Directory {
         // What a device signed before the person withdrew its certificate stays valid.
         let granted = self.is_granted_at(by, if self.enforced { at } else { HEAD }) || receipt && self.is_certified_at(by, at)
             // Otherwise a replica set up after an administrator revoked the device could
-            // not read the person's key.
-            || receipt && db_id == crate::rights::USER_DIRECTORY_DB && m.doc_id.starts_with("userkey_") && self.is_granted_at(by, at);
+            // not read the person's key, and an administrator's key in parts was lost with it.
+            || receipt
+                && db_id == crate::rights::USER_DIRECTORY_DB
+                && ["userkey_", "wks_"].iter().any(|p| m.doc_id.starts_with(p))
+                && self.is_granted_at(by, at);
         if !granted
             && !self.is_admin_at(&m.created_by_public_key, at)
             && !self.guests.wrote(m, db_id)
@@ -639,13 +657,13 @@ impl Doc {
         for ((at, _), e) in order.iter().zip(&entries) {
             // Failing is safer than skipping: this could be a revocation.
             let plain = keys.decrypt(&e.meta.decryption_key_id, &e.data).with_context(|| format!("directory entry {}", e.meta.id))?;
-            am.load_incremental(&plain).with_context(|| format!("directory entry {}", e.meta.id))?;
+            foreign::add(&mut am, &plain).with_context(|| format!("directory entry {}", e.meta.id))?;
             match e.meta.entry_type.as_str() {
                 "doc_delete" => deleted = true,
                 "doc_create" | "doc_undelete" => deleted = false,
                 _ => {}
             }
-            let data = if deleted { None } else { Some(serde_json::to_value(AutoSerde::from(&am))?) };
+            let data = if deleted { None } else { Some(foreign::guarded(|| Ok(serde_json::to_value(AutoSerde::from(&am))?))?) };
             out.push(Revision { at: *at, data });
         }
         let out = Arc::new(out);

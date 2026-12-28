@@ -6,6 +6,7 @@
 //! Tickets for guests are read here as well. They may be changed, by the same person.
 use crate::crypto::KeyRing;
 use crate::entry::EntryMeta;
+use crate::foreign::{check_record, guarded};
 use crate::trust::HEAD;
 use crate::Store;
 use anyhow::Result;
@@ -33,20 +34,24 @@ struct Change {
 impl Written {
     /// With the changes of everyone whom `counts` accepts, by key and time.
     pub fn changed(&self, counts: impl Fn(&str, i64) -> bool) -> Result<Value> {
-        let mut am = AutoCommit::new();
-        am.load_incremental(&self.first)?;
-        for c in self.changes.iter().filter(|c| counts(&c.by, c.at)) {
-            am.load_incremental(&c.data)?;
-        }
-        Ok(serde_json::to_value(AutoSerde::from(&am))?)
+        let changes = || self.changes.iter().filter(|c| counts(&c.by, c.at)).map(|c| &c.data);
+        content(std::iter::once(&self.first).chain(changes()))
     }
 }
 
 /// The content of a first entry.
 pub fn first_content(plain: &[u8]) -> Result<Value> {
-    let mut am = AutoCommit::new();
-    am.load_incremental(plain)?;
-    Ok(serde_json::to_value(AutoSerde::from(&am))?)
+    content(std::iter::once(plain))
+}
+fn content(changes: impl Iterator<Item = impl AsRef<[u8]>>) -> Result<Value> {
+    guarded(|| {
+        let mut am = AutoCommit::new();
+        for c in changes {
+            check_record(c.as_ref())?;
+            am.load_incremental(c.as_ref())?;
+        }
+        Ok(serde_json::to_value(AutoSerde::from(&am))?)
+    })
 }
 
 /// All that can be read of those whose id starts with `prefix`, also withdrawn ones.

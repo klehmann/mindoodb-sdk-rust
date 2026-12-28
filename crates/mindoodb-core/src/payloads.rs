@@ -6,7 +6,7 @@ use crate::doc::{is_state, Document};
 use crate::load::Load;
 use crate::{clock, plan, EntryMeta};
 use anyhow::{anyhow, ensure, Result};
-use automerge::{legacy, AutoCommit, Change};
+use automerge::{legacy, AutoCommit};
 use std::collections::HashSet;
 
 pub struct Payloads {
@@ -83,7 +83,7 @@ impl Db<'_> {
         if plan::is_deleted(metas.iter()) {
             return Ok(());
         }
-        let change = Change::from_bytes(change.to_vec())?;
+        let change = crate::foreign::change(change)?;
         let mut builds_on: Vec<String> = change.deps().iter().map(ToString::to_string).collect();
         builds_on.sort();
         ensure!(builds_on == now.heads, "The delete change for {doc_id} does not build on the document's current heads");

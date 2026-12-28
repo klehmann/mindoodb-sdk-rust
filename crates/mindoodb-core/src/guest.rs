@@ -153,7 +153,7 @@ impl GuestSession {
     pub fn resume(at: &At, saved: &SavedSession) -> Result<Option<Self>> {
         let claims = Token::peek(&saved.token)?;
         let who = Self::identity(at, &saved.transport_key)?;
-        if claims.exp * 1000 <= now_ms() + 30_000 || !same_key(&claims.device_signing_key, &who.signing_public_pem) {
+        if claims.exp.saturating_mul(1000) <= now_ms() + 30_000 || !same_key(&claims.device_signing_key, &who.signing_public_pem) {
             return Ok(None);
         }
         let done = SignedIn { token: saved.token.clone(), remembered_until: None, until: None };
@@ -163,7 +163,7 @@ impl GuestSession {
         self.claims.guest_ticket_id.as_deref().unwrap_or_default()
     }
     pub fn expires_at(&self) -> i64 {
-        self.claims.exp * 1000
+        self.claims.exp.saturating_mul(1000)
     }
     pub fn at(&self, db: &str) -> HttpClient {
         HttpClient::with_token(&self.server, &self.tenant, db, &self.who, &self.token)

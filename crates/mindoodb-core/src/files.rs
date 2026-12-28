@@ -376,6 +376,8 @@ pub fn read_plan(store: &Store, last_chunk: &str, size: u64, start: u64, end: u6
     ensure!(end <= size, "End byte {end} exceeds attachment size {size}");
     let mut chunks = VecDeque::new();
     let (mut at, mut next, mut from, mut depth) = (size, Some(last_chunk.to_string()), None, 0);
+    // Their author decided what they follow.
+    let mut seen = HashSet::new();
     while start < end && at > start {
         let id = next.with_context(|| format!("Attachment chunk chain ended before covering declared attachment size {size}"))?;
         let Some(m) = store.get_meta(&id)? else {
@@ -385,6 +387,7 @@ pub fn read_plan(store: &Store, last_chunk: &str, size: u64, start: u64, end: u6
             let gap = MissingDependency { start: last_chunk.into(), missing: id, referenced_by: from, depth, resolved: depth };
             return Err(anyhow::Error::new(gap).context(text));
         };
+        ensure!(seen.insert(id.clone()), "Attachment chunk {id} follows itself");
         ensure!(m.entry_type == "attachment_chunk", "Entry {id} is not an attachment chunk");
         ensure!(m.dependency_ids.len() <= 1, "Attachment chunk {id} has unexpected dependency fanout");
         ensure!(m.original_size > 0, "Attachment chunk {id} has invalid originalSize {}", m.original_size);
@@ -571,6 +574,28 @@ impl Db<'_> {
     /// For reading here and there.
     pub fn open_attachment(&self, doc: &Document, id: &str) -> Result<AttachmentFile> {
         Ok(AttachmentFile { from: self.source(doc.attachment(id)?)?, chunks: None, last: None })
+    }
+    /// What is in chunks of a file that somebody else has and that shall not stay here, one after the other
+    /// as in the file. They count like those that are here.
+    pub fn read_chunks(&self, doc: &Document, id: &str, chunks: Vec<Entry>) -> Result<Vec<u8>> {
+        let mut from = self.source(doc.attachment(id)?)?;
+        if let Some(first) = chunks.first() {
+            from.keys = self.ring(Some(first.meta.decryption_key_id.as_str()))?;
+        }
+        let mut out = vec![];
+        let mut last: Option<String> = None;
+        for e in chunks {
+            let m = &e.meta;
+            ensure!(m.entry_type == "attachment_chunk", "Entry {} is not an attachment chunk", m.id);
+            ensure!(
+                last.is_none() || last.as_ref() == m.dependency_ids.first(),
+                "Attachment chunk {} does not follow the one before",
+                m.id
+            );
+            last = Some(m.id.clone());
+            out.extend(from.open(e)?);
+        }
+        Ok(out)
     }
     fn collect(&self, file: Attachment, start: u64, end: u64) -> Result<Vec<u8>> {
         // The size is only a claim until the chunks are read, so nothing is reserved for it.

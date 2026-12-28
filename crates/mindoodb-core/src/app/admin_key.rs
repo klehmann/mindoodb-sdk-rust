@@ -1,0 +1,242 @@
+//! Who has the administrator's key. At first it is whole on the device that founded the tenant. Once it is shared,
+//! each device of the person has a part and no device the key: whoever steals one is no administrator. Two parts
+//! open it for a while, from two devices or from the sheet of paper. See `crate::admin_parts`.
+use super::{read, Account, App, ACCOUNT};
+use crate::admin_parts::{self, Answer, Asked, Request, Shared};
+use crate::crypto::fingerprint;
+use crate::lock::Mutex;
+use crate::people::Device;
+use crate::trust::norm;
+use crate::user::PrivateUserId;
+use crate::{clock, Identity};
+use anyhow::{bail, ensure, Context, Result};
+use serde::Serialize;
+use std::sync::Arc;
+
+/// So long it stays open.
+const OPEN_MS: i64 = 5 * 60_000;
+
+pub(super) enum AdminState {
+    /// Nobody, or a device with a part.
+    Closed,
+    Whole(Arc<Identity>),
+    Open {
+        who: Arc<Identity>,
+        until: i64,
+        secret: String,
+    },
+    Asked(Arc<Asked>),
+    Refused,
+}
+impl AdminState {
+    pub fn of(account: &Account, password: &str) -> Result<Mutex<Self>> {
+        let who = account.admin.as_ref().map(|a| a.unlock(password)).transpose()?;
+        Ok(Mutex::new(who.map_or(Self::Closed, |w| Self::Whole(Arc::new(w)))))
+    }
+    pub fn open(&self) -> Option<Arc<Identity>> {
+        match self {
+            Self::Whole(who) => Some(who.clone()),
+            Self::Open { who, until, .. } if clock::now() < *until => Some(who.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// What this device can do as administrator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AdminAccess {
+    /// The person is no administrator.
+    None,
+    /// Everything: only this device has the key.
+    Whole,
+    /// Another device of the person, or the sheet, has to open the key.
+    Locked,
+    /// Another device was asked and has not answered yet.
+    Asked,
+    /// The person said no there.
+    Refused,
+    /// Everything, for a few minutes.
+    Open,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminKey {
+    pub access: AdminAccess,
+    /// If it is open.
+    pub until: Option<i64>,
+    /// The labels of the devices with a part.
+    pub devices: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminKeySheet {
+    /// To print, best as a QR code: nobody can show it again.
+    pub code: String,
+    /// The labels of the devices with a part.
+    pub devices: Vec<String>,
+}
+
+impl App {
+    fn shared_admin(&self) -> Result<Option<Shared>> {
+        let root = norm(self.tenant.root_admin());
+        Ok(self.tenant.shared_admins()?.into_iter().find(|s| norm(&s.admin.user_signing_key_pair.public_key) == root))
+    }
+    /// Whether the person at this device is administrator, also while the key is locked.
+    pub fn is_admin(&self) -> bool {
+        // Whoever has it open need not look for it.
+        self.admin().is_some() || !self.is_guest && self.shared_admin().is_ok_and(|s| s.is_some())
+    }
+    pub(super) fn need_admin(&self) -> Result<Arc<Identity>> {
+        match self.admin() {
+            Some(who) => Ok(who),
+            None if self.is_admin() => bail!("the administrator's key is locked: ask another device of yours for it, or use the sheet"),
+            None => bail!("only an administrator can do this"),
+        }
+    }
+    pub(super) fn has_whole_admin_key(&self) -> bool {
+        matches!(*self.admin.lock().unwrap(), AdminState::Whole(_))
+    }
+    pub fn admin_key(&self) -> Result<AdminKey> {
+        self.take_admin_answer()?;
+        let shared = self.shared_admin()?;
+        let (access, until) = match &*self.admin.lock().unwrap() {
+            AdminState::Whole(_) => (AdminAccess::Whole, None),
+            AdminState::Open { until, .. } if clock::now() < *until => (AdminAccess::Open, Some(*until)),
+            _ if shared.is_none() => (AdminAccess::None, None),
+            AdminState::Asked(_) => (AdminAccess::Asked, None),
+            AdminState::Refused => (AdminAccess::Refused, None),
+            _ => (AdminAccess::Locked, None),
+        };
+        Ok(AdminKey { access, until, devices: shared.map(|s| self.part_labels(&s)).transpose()?.unwrap_or_default() })
+    }
+    fn part_labels(&self, shared: &Shared) -> Result<Vec<String>> {
+        let mut out: Vec<String> = self.tenant.admin_part_holders(shared)?.into_iter().map(|h| h.label).collect();
+        out.sort();
+        Ok(out)
+    }
+    /// Splits the key among all devices of the person that have been let in, and makes a sheet with which one of
+    /// them, or a new one, can open it too. From then on no device has it alone. Doing it again makes all earlier
+    /// parts and sheets worthless, which is right after a device was lost: remove that one first.
+    pub fn share_admin_key(&self) -> Result<AdminKeySheet> {
+        ensure!(!self.is_guest, "the app keeps the keys of this tenant");
+        let who = self.need_admin()?;
+        ensure!(self.server().is_some(), "no server is set");
+        self.sync(&[])?;
+        let rescue: Vec<String> = self.tenant.rescue_signing_keys()?.into_iter().map(|(_, k)| norm(&k)).collect();
+        let mut devices = self.tenant.devices_with_user_key()?;
+        devices.retain(|d| !rescue.contains(&norm(&d.signing_public_key)));
+        let me = self.tenant.my_fingerprint();
+        ensure!(devices.iter().any(|d| fingerprint(&d.encryption_public_key) == me), "this device has not been approved yet");
+        ensure!(devices.len() > 1, "a second device is needed: add it with `add_own_device` first");
+        let secret = admin_parts::new_secret();
+        let admin = PrivateUserId::of(&who, &secret)?;
+        let shared = self.tenant.share_admin(&admin, &secret, &devices)?;
+        let sheet = AdminKeySheet { code: admin_parts::sheet(&admin.username, &secret)?, devices: self.part_labels(&shared)? };
+        ensure!(self.sync(&[])?.refused == 0, "the server did not take the parts of the key");
+        // Not sooner: now the others can have their parts.
+        self.forget_whole_admin_key()?;
+        self.open_admin(who, secret);
+        Ok(sheet)
+    }
+    fn forget_whole_admin_key(&self) -> Result<()> {
+        let mut account = self.account.lock().unwrap();
+        self.check_password_is_ours(&account)?;
+        let at = self.dir.join(ACCOUNT);
+        let there: Account = read(&at)?.context("the account is gone")?;
+        let next = Account { admin: None, ..there };
+        crate::disk::replace_durably(&at, &serde_json::to_vec(&next)?)?;
+        *account = next;
+        Ok(())
+    }
+    fn open_admin(&self, who: Arc<Identity>, secret: String) {
+        *self.admin.lock().unwrap() = AdminState::Open { who, until: clock::now() + OPEN_MS, secret };
+    }
+    /// A new device that this one has just added gets a part, if the key is open.
+    pub(super) fn share_with_new_device(&self, r: &crate::join::JoinRequest) -> Result<()> {
+        let secret = match &*self.admin.lock().unwrap() {
+            AdminState::Open { until, secret, .. } if clock::now() < *until => secret.clone(),
+            _ => return Ok(()),
+        };
+        let Some(shared) = self.shared_admin()? else { return Ok(()) };
+        let is_it = |d: &Device| norm(&d.signing_public_key) == norm(&r.signing_public_key);
+        let device = self.tenant.devices_with_user_key()?.into_iter().find(is_it).context("the new device has no key yet")?;
+        self.tenant.give_admin_part(&shared, &secret, &device)
+    }
+    fn sync_if_possible(&self) -> Result<()> {
+        if self.server().is_some() {
+            ensure!(self.sync(&[])?.refused == 0, "the server did not take it");
+        }
+        Ok(())
+    }
+    /// Asks the other devices of the person to open the key here. `reason` is what they show. After each `sync`
+    /// `admin_key` tells whether one has answered.
+    pub fn ask_for_admin_key(&self, reason: &str) -> Result<()> {
+        if self.admin().is_some() {
+            return Ok(());
+        }
+        let shared = self.shared_admin()?.context("only an administrator can do this")?;
+        ensure!(self.tenant.my_admin_part(&shared)?.is_some(), "this device has no part of the administrator's key: use the sheet");
+        let asked = Arc::new(self.tenant.ask_for_admin_part(&shared, reason)?);
+        let before = std::mem::replace(&mut *self.admin.lock().unwrap(), AdminState::Asked(asked));
+        if let AdminState::Asked(old) = before {
+            self.tenant.forget_admin_request(&old)?;
+        }
+        self.sync_if_possible()
+    }
+    pub(super) fn take_admin_answer(&self) -> Result<()> {
+        let asked = match &*self.admin.lock().unwrap() {
+            AdminState::Asked(asked) => asked.clone(),
+            _ => return Ok(()),
+        };
+        let next = match self.tenant.admin_answer(&asked) {
+            Ok(None) => return Ok(()),
+            Ok(Some(Answer::Part(part))) => match self.with_part(part) {
+                Ok(open) => open,
+                // Not from a device that means well.
+                Err(_) => AdminState::Closed,
+            },
+            Ok(Some(Answer::Refused)) => AdminState::Refused,
+            Err(_) => AdminState::Closed,
+        };
+        {
+            let mut now = self.admin.lock().unwrap();
+            if !matches!(&*now, AdminState::Asked(a) if Arc::ptr_eq(a, &asked)) {
+                return Ok(());
+            }
+            *now = next;
+        }
+        self.tenant.forget_admin_request(&asked)
+    }
+    fn with_part(&self, part: admin_parts::Part) -> Result<AdminState> {
+        let shared = self.shared_admin()?.context("the key was shared anew")?;
+        let mine = self.tenant.my_admin_part(&shared)?.context("this device has no part of the administrator's key")?;
+        let secret = admin_parts::combine(&[mine, part])?;
+        let who = Arc::new(shared.admin.unlock(&secret)?);
+        Ok(AdminState::Open { who, until: clock::now() + OPEN_MS, secret })
+    }
+    /// The same with the code of the sheet, also on a device without a part.
+    pub fn open_admin_key(&self, code: &str) -> Result<()> {
+        let (_, secret) = admin_parts::read_sheet(code)?;
+        let shared = self.shared_admin()?.context("only an administrator can do this")?;
+        let who = shared.admin.unlock(&secret).ok().context("this sheet is not valid any more")?;
+        self.open_admin(Arc::new(who), secret);
+        Ok(())
+    }
+    /// Before the time is over. Does nothing if the key is not shared.
+    pub fn lock_admin_key(&self) {
+        let mut now = self.admin.lock().unwrap();
+        if matches!(*now, AdminState::Open { .. }) {
+            *now = AdminState::Closed;
+        }
+    }
+    /// What other devices of the person ask this one, after `sync`.
+    pub fn admin_key_requests(&self) -> Result<Vec<Request>> {
+        self.tenant.admin_part_requests()
+    }
+    /// Only after the person has agreed at this device: whoever has the other one is administrator then.
+    pub fn answer_admin_key_request(&self, id: &str, allow: bool) -> Result<()> {
+        self.tenant.answer_admin_request(id, allow)?;
+        self.sync_if_possible()
+    }
+}

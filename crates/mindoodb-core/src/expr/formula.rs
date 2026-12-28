@@ -246,6 +246,10 @@ impl Parser<'_> {
                     'n' => '\n',
                     'r' => '\r',
                     't' => '\t',
+                    // `format` writes these three like JSON. (The reference reads them as letters.)
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    'u' => self.unit()?,
                     c => c,
                 }),
                 '\\' => {}
@@ -256,6 +260,24 @@ impl Parser<'_> {
         }
         self.fail("Unterminated string literal")
     }
+    /// Behind `\u`: four digits, or a pair of surrogates.
+    fn unit(&mut self) -> R<char> {
+        let four = |s: &str| s.get(..4).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|h| u16::from_str_radix(h, 16).ok());
+        let rest = &self.source[self.at..];
+        let Some(first) = four(rest) else { return self.fail("Expected four hexadecimal digits") };
+        if let Some(c) = char::from_u32(first.into()) {
+            self.at += 4;
+            return Ok(c);
+        }
+        let second = rest[4..].strip_prefix("\\u").and_then(four);
+        match second.map(|second| char::decode_utf16([first, second]).next()) {
+            Some(Some(Ok(c))) => {
+                self.at += 10;
+                Ok(c)
+            }
+            _ => self.fail("Unpaired surrogate"),
+        }
+    }
     fn number(&mut self) -> R<Value> {
         let rest = &self.source[self.at..];
         let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
@@ -264,9 +286,17 @@ impl Parser<'_> {
         if rest[len..].starts_with('.') {
             len += 1 + digits(&rest[len + 1..]);
         }
-        let Ok(n) = rest[..len].parse::<f64>() else { return self.fail("Expected number literal") };
+        // `format` writes very large and very small ones like this.
+        if let Some(power) = rest[len..].strip_prefix(['e', 'E']) {
+            let sign = usize::from(power.starts_with(['+', '-']));
+            let n = digits(&power[sign..]);
+            len += if n > 0 { 1 + sign + n } else { 0 };
+        }
+        let Some(n) = rest[..len].parse::<f64>().ok().filter(|n| n.is_finite()) else { return self.fail("Expected number literal") };
         self.at += len;
-        Ok(rest[..len].parse::<i64>().map_or_else(|_| n.into(), Into::into))
+        // 2e3 is 2000, as in the reference.
+        let is_whole = n.fract() == 0.0 && n.abs() < (1i64 << 53) as f64;
+        Ok(if is_whole { (n as i64).into() } else { rest[..len].parse::<i64>().map_or_else(|_| n.into(), Into::into) })
     }
     fn name(&mut self) -> R<String> {
         let starts = |c: char| c.is_ascii_alphabetic() || c == '_' || c == '$';

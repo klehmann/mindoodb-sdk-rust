@@ -1,6 +1,8 @@
 //! What an app shows: categorized views, search, earlier states of documents and files.
 use super::App;
+use crate::db::Db;
 use crate::edit::DocumentUpdate;
+use crate::filing::FilingOptions;
 use crate::fulltext::{TextConfig, TextSearch};
 use crate::history::Event;
 use crate::query::{Aggregate, Filter};
@@ -25,6 +27,19 @@ struct Design {
     categorization_style: Option<String>,
     #[serde(default)]
     sources: Vec<Source>,
+    /// Folders that `folders` and `inFolder` in expressions ask for by `name`.
+    #[serde(default)]
+    filing: Vec<Folders>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Folders {
+    name: String,
+    store: String,
+    db: String,
+    /// As in `Source`.
+    tenant: Option<String>,
+    decryption_key_id: Option<String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -219,10 +234,11 @@ impl Source {
 }
 /// Those a view with this design shows, with the tenant if it is another one.
 pub(super) fn databases(here: &str, db: &str, design: &str) -> BTreeSet<(Option<String>, String)> {
-    let sources = serde_json::from_str::<Design>(design).map(|d| d.sources).unwrap_or_default();
+    let Ok(Design { mut sources, filing, .. }) = serde_json::from_str(design) else { return [(None, db.into())].into() };
     if sources.is_empty() {
-        return [(None, db.into())].into();
+        sources.push(Source { db: db.into(), ..Default::default() });
     }
+    sources.extend(filing.into_iter().map(|f| Source { db: f.db, tenant: f.tenant, ..Default::default() }));
     let one = |s: Source| if s.is_elsewhere(here) { (s.tenant, s.db) } else { (None, super::draft::beside(db, &s.db)) };
     sources.into_iter().map(one).collect()
 }
@@ -326,6 +342,13 @@ impl App {
         self.db(db)?.restore(id, change).map(|_| ())
     }
 }
+/// A database of a view of `db`, which may belong to a draft.
+fn shown<'a>(here: &'a Tenant, db: &str, elsewhere: Option<&'a Arc<Tenant>>, name: &str) -> Result<Db<'a>> {
+    match elsewhere {
+        Some(t) => t.open_db(name),
+        None => super::draft::database(here, &super::draft::beside(db, name)),
+    }
+}
 /// A view that is up to date. Its rows stay on this device.
 pub(super) fn open_view<T>(here: &Tenant, db: &str, design: &str, f: impl FnOnce(&View, Stats) -> Result<T>) -> Result<T> {
     let mut made: Value = serde_json::from_str(design).context("the view is not valid")?;
@@ -340,15 +363,15 @@ pub(super) fn open_view<T>(here: &Tenant, db: &str, design: &str, f: impl FnOnce
     if sources.is_empty() {
         sources.push(Source { db: db.into(), ..Default::default() });
     }
-    let mut tenants = vec![];
-    for s in &sources {
-        tenants.push(if s.is_elsewhere(here.id()) { s.tenant.as_deref().map(super::others::find).transpose()? } else { None });
+    let elsewhere = |tenant: &Option<String>| tenant.as_deref().filter(|t| *t != here.id()).map(super::others::find).transpose();
+    let tenants = sources.iter().map(|s| elsewhere(&s.tenant)).collect::<Result<Vec<_>>>()?;
+    let of_folders = design.filing.iter().map(|f| elsewhere(&f.tenant)).collect::<Result<Vec<_>>>()?;
+    for (f, tenant) in design.filing.iter().zip(&of_folders) {
+        let options = f.decryption_key_id.as_ref().map(|k| FilingOptions { key_id: k.clone(), ..Default::default() });
+        view = view.with_filing(&f.name, shown(here, db, tenant.as_ref(), &f.db)?.filing_with(&f.store, options.unwrap_or_default())?);
     }
     for (s, tenant) in sources.into_iter().zip(&tenants) {
-        let from = match tenant {
-            Some(t) => t.open_db(&s.db)?,
-            None => super::draft::database(here, &super::draft::beside(db, &s.db))?,
-        };
+        let from = shown(here, db, tenant.as_ref(), &s.db)?;
         let mut source = ViewSource::from(&from);
         source.origin = Some(s.origin.unwrap_or_else(|| if tenant.is_some() { from.origin() } else { s.db }));
         if let Some(f) = s.filter.or(design.filter.clone()) {

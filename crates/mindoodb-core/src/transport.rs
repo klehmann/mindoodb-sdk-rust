@@ -1,7 +1,6 @@
 //! Blocking HTTP requests. Native code uses ureq; in the browser the core runs in a
 //! dedicated worker, where synchronous XMLHttpRequest is allowed. That keeps one
 //! blocking sync implementation for all platforms.
-#[cfg(not(target_family = "wasm"))]
 use crate::rpc::{self, Locator};
 use crate::value::parse_iso;
 use anyhow::Result;
@@ -153,19 +152,28 @@ pub struct Stream {
 
 #[cfg(target_family = "wasm")]
 #[derive(Clone, Default)]
-pub struct Transport;
+pub struct Transport(());
 
 #[cfg(target_family = "wasm")]
 impl Transport {
     pub fn get(&self, url: &str, auth: Option<&str>) -> Result<Answer> {
+        if Locator::is_one(url) {
+            return rpc::ask("GET", url, auth, &[]);
+        }
         self.request("GET", url, &auth.map(|a| ("authorization", a)).into_iter().collect::<Vec<_>>(), None)
     }
     pub fn post(&self, url: &str, content_type: &str, auth: Option<&str>, body: &[u8]) -> Result<Answer> {
+        if Locator::is_one(url) {
+            return rpc::ask("POST", url, auth, body);
+        }
         let auth = auth.map(|a| ("authorization", a));
         let headers: Vec<(&str, &str)> = [("content-type", content_type)].into_iter().chain(auth).collect();
         self.request("POST", url, &headers, Some(body))
     }
     pub fn call(&self, method: &str, url: &str, auth: Option<&str>, body: Option<&[u8]>) -> Result<Answer> {
+        if Locator::is_one(url) {
+            return rpc::ask(method, url, auth, body.unwrap_or_default());
+        }
         let auth = auth.map(|a| ("authorization", a));
         let headers: Vec<(&str, &str)> = [("content-type", "application/json")].into_iter().chain(auth).collect();
         self.request(method, url, &headers, body)

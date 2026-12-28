@@ -183,13 +183,33 @@ fn open(store: &Mutex<Store>) -> Result<crate::lock::MutexGuard<'_, Store>> {
     }
     Ok(s)
 }
+pub(crate) fn head_of(s: &Store) -> Result<Head> {
+    Ok(Head { epoch: s.epoch.clone(), max_receipt_order: s.max_order(), entry_count: Some(s.count()?) })
+}
+/// Those that are what their author signed, and why the others are not.
+pub(crate) fn verified(mut entries: Vec<Entry>) -> (Vec<Entry>, Vec<Rejected>) {
+    let mut rejected = vec![];
+    entries.retain(|e| match e.verify() {
+        Ok(()) => true,
+        Err(why) => {
+            rejected.push(Rejected { id: e.meta.id.clone(), reason: why.to_string(), class: Class::Signature });
+            false
+        }
+    });
+    (entries, rejected)
+}
+pub(crate) fn put_verified(store: &mut Store, (entries, rejected): (Vec<Entry>, Vec<Rejected>)) -> Result<Ack> {
+    store.put(&entries)?;
+    // Whoever reads them next need not check them again.
+    entries.iter().for_each(|e| store.note_genuine(&e.meta));
+    Ok(Ack { receipts: vec![], rejected })
+}
 impl Peer for Mutex<Store> {
     fn identity(&self) -> Result<String> {
         Ok(open(self)?.epoch.clone())
     }
     fn head(&self) -> Result<Head> {
-        let s = open(self)?;
-        Ok(Head { epoch: s.epoch.clone(), max_receipt_order: s.max_order(), entry_count: Some(s.count()?) })
+        head_of(&*open(self)?)
     }
     fn scan(&self, cursor: Option<&Cursor>, limit: usize) -> Result<Scan> {
         let s = open(self)?;
@@ -207,20 +227,9 @@ impl Peer for Mutex<Store> {
     }
     /// Whoever hands over an entry may have changed it: one with a wrong signature or
     /// content stays out, and the others get in.
-    fn put(&self, mut entries: Vec<Entry>) -> Result<Ack> {
-        let mut rejected = vec![];
-        entries.retain(|e| match e.verify() {
-            Ok(()) => true,
-            Err(why) => {
-                rejected.push(Rejected { id: e.meta.id.clone(), reason: why.to_string(), class: Class::Signature });
-                false
-            }
-        });
-        let mut store = open(self)?;
-        store.put(&entries)?;
-        // Whoever reads them next need not check them again.
-        entries.iter().for_each(|e| store.note_genuine(&e.meta));
-        Ok(Ack { receipts: vec![], rejected })
+    fn put(&self, entries: Vec<Entry>) -> Result<Ack> {
+        let checked = verified(entries);
+        put_verified(&mut *open(self)?, checked)
     }
     fn needed(&self) -> Result<Vec<String>> {
         crate::dense::needed(&*open(self)?)
@@ -537,8 +546,38 @@ impl Run<'_> {
         s: &'s Scope<'s, '_>,
         from: &Head,
         to: &Head,
+        cursor: Option<Cursor>,
+        held: Option<(String, u32)>,
+    ) -> Result<bool> {
+        let known = self.o.known.and_then(|k| k.lock().unwrap().take()).filter(|k| k.epoch == to.epoch);
+        let known = match known {
+            Some(known) => known,
+            None => {
+                // An empty target misses everything.
+                let empty = to.max_receipt_order == 0;
+                let offered = from.max_receipt_order.saturating_sub(cursor.as_ref().map_or(0, |c| c.receipt_order));
+                let pays = to.epoch != DROP_ONLY
+                    && to.entry_count.is_none_or(|n| offered.saturating_mul(HAS_BYTES) > n.saturating_mul(BLOOM_BYTES));
+                let bloom = if empty || !pays { None } else { Some(Bloom::from_summary(self.target.bloom()?)?) };
+                Known { epoch: to.epoch.clone(), from: from.clone(), page: None, empty, bloom, sent: HashSet::new() }
+            }
+        };
+        let (first, mut known) = (known.page.clone().filter(|_| self.o.known.is_some()), Some(known));
+        let moved = self.page_by_page(s, from, to, cursor, held, &mut known);
+        if let (Err(_), Some(k), Some(known)) = (&moved, self.o.known, known) {
+            // The next one begins at the same place.
+            *k.lock().unwrap() = Some(Known { page: first, ..known });
+        }
+        moved
+    }
+    fn page_by_page<'s>(
+        &'s self,
+        s: &'s Scope<'s, '_>,
+        from: &Head,
+        to: &Head,
         mut cursor: Option<Cursor>,
         held: Option<(String, u32)>,
+        kept: &mut Option<Known>,
     ) -> Result<bool> {
         let limit = self.o.page.max(1);
         let look = |at: Option<Cursor>| {
@@ -547,19 +586,8 @@ impl Run<'_> {
             }
             Job::start(s, move || self.source.scan(at.as_ref(), limit))
         };
-        let known = self.o.known.and_then(|k| k.lock().unwrap().take()).filter(|k| k.epoch == to.epoch);
-        let mut known = match known {
-            Some(known) => known,
-            None => {
-                // An empty target misses everything.
-                let empty = to.max_receipt_order == 0;
-                let offered = from.max_receipt_order - cursor.as_ref().map_or(0, |c| c.receipt_order);
-                let pays = to.epoch != DROP_ONLY && to.entry_count.is_none_or(|n| offered * HAS_BYTES > n * BLOOM_BYTES);
-                let bloom = if empty || !pays { None } else { Some(Bloom::from_summary(self.target.bloom()?)?) };
-                Known { epoch: to.epoch.clone(), from: from.clone(), page: None, empty, bloom, sent: HashSet::new() }
-            }
-        };
-        let mut next = Some(known.page.take().map_or_else(|| look(cursor.clone()), |page| Job::Later(Box::new(|| Ok(page)))));
+        let first = kept.as_mut().expect("the caller has it").page.take();
+        let mut next = Some(first.map_or_else(|| look(cursor.clone()), |page| Job::Later(Box::new(|| Ok(page)))));
         // Set as soon as the place stays in front of a refused entry.
         let mut hold: Option<(Option<Cursor>, (String, u32))> = None;
         let mut after: Option<Job<Result<()>>> = None;
@@ -572,10 +600,10 @@ impl Run<'_> {
             let place = Place { source_epoch: from.epoch.clone(), target_epoch: to.epoch.clone(), cursor, hold };
             self.places.set_place(self.key, Some(&place))
         };
-        let stop = |mut known: Known, cursor, page: Option<Scan>, hold: &_| {
+        let stop = |known: Option<Known>, cursor, page: Option<Scan>, hold: &_| {
             self.out.lock().unwrap().cancelled = true;
             save(cursor, hold)?;
-            if let Some(k) = self.o.known {
+            if let (Some(k), Some(mut known)) = (self.o.known, known) {
                 known.sent.extend(self.sent.lock().unwrap().drain());
                 known.page = page;
                 *k.lock().unwrap() = Some(known);
@@ -585,7 +613,7 @@ impl Run<'_> {
         while let Some(job) = next.take() {
             // The next page may be on its way.
             if page > 0 && self.cancelled() {
-                stop(known, cursor, None, &hold)?;
+                stop(kept.take(), cursor, None, &hold)?;
                 return after.map_or(Ok(()), Job::wait).map(|()| false);
             }
             let mut found = job.wait()?;
@@ -601,6 +629,10 @@ impl Run<'_> {
             found.entries.retain(|m| m.receipt_order.is_none_or(|o| o <= from.max_receipt_order));
             let entries = found.entries;
             if entries.len() == all && found.has_more && !self.cancelled() {
+                // Otherwise the other side could keep this one busy forever.
+                let at = |c: &Option<Cursor>| c.as_ref().map(|c| c.receipt_order);
+                let goes_on = found.next_cursor.is_some() && found.next_cursor != cursor && at(&found.next_cursor) >= at(&cursor);
+                ensure!(goes_on, "the other side says that there is more, but not where");
                 if cfg!(target_family = "wasm") {
                     self.source.scan_ahead(found.next_cursor.as_ref(), limit);
                 }
@@ -617,7 +649,7 @@ impl Run<'_> {
             } else {
                 vec![]
             };
-            let missing = if self.cancelled() { entries } else { self.missing(entries, &known)? };
+            let missing = if self.cancelled() { entries } else { self.missing(entries, kept.as_ref().expect("it goes at the end"))? };
             let any = !missing.is_empty();
             let mut rejected = vec![];
             for phase in phases(missing) {
@@ -646,7 +678,7 @@ impl Run<'_> {
             drop(out);
             if self.cancelled() {
                 // This page may be incomplete.
-                stop(known, cursor, again, &hold)?;
+                stop(kept.take(), cursor, again, &hold)?;
                 return after.map_or(Ok(()), Job::wait).map(|()| false);
             }
             cursor = end;
@@ -741,7 +773,7 @@ impl Run<'_> {
         let mut bytes = 0;
         let fit = metas.iter().take(self.o.batch.max(1)).take_while(|m| {
             let first = bytes == 0;
-            bytes += m.encrypted_size.max(1);
+            bytes = m.encrypted_size.max(1).saturating_add(bytes);
             first || bytes <= self.o.batch_bytes
         });
         fit.count()

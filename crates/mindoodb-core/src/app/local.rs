@@ -110,11 +110,10 @@ impl App {
     /// `App` afterwards. The server and others keep what they have. Fails with [`OnlyHere`] if there are
     /// changes that are not on the server or if this device administers the tenant, unless `anyway`.
     pub fn delete_tenant(&self, anyway: bool) -> Result<()> {
-        #[cfg(not(target_family = "wasm"))]
         self.stop_direct();
         let _one = self.without_sync();
         if !anyway {
-            ensure!(self.admin.is_none(), OnlyHere("only this device has the administrator's keys of the tenant".into()));
+            ensure!(!self.has_whole_admin_key(), OnlyHere("only this device has the administrator's keys of the tenant".into()));
             for db in self.names()?.iter().map(String::as_str).chain([USER_DIRECTORY_DB]) {
                 let unsent = self.unsent(db)?;
                 ensure!(unsent == 0, OnlyHere(format!("database \"{db}\" has {unsent} changes that are not on the server")));
@@ -127,7 +126,6 @@ impl App {
         if self.tenant.is_gone() || self.tenant.wipe_doc(&self.tenant.who.signing_public_pem)?.is_none() {
             return Ok(());
         }
-        #[cfg(not(target_family = "wasm"))]
         self.stop_direct();
         self.delete_all()?;
         Err(Wiped.into())

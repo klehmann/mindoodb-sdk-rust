@@ -590,6 +590,48 @@ fn all_ways_into_a_tenant() -> Result<()> {
     let has = |team: &Tenant| team.database("notes").document::<Object>(&secret).unwrap().is_some();
     assert_eq!((has(&anna), has(&ben), has(&cleo)), (true, true, false));
 
+    // The administrator's key in parts.
+    let access = |team: &Tenant| team.admin_key().state().unwrap().access;
+    assert_eq!(access(&anna), AdminAccess::Whole);
+    let sheet = anna.admin_key().share()?;
+    assert!(sheet.devices.len() == 2 && sheet.devices.contains(&"Tablet".to_string()));
+    anna.admin_key().lock();
+    assert!(access(&anna) == AdminAccess::Locked && anna.is_admin());
+    tablet.sync(&[])?;
+    tablet.admin_key().ask("Let Dora in")?;
+    anna.sync(&[])?;
+    let asked = anna.admin_key().requests()?;
+    assert_eq!((asked.len(), asked[0].device.as_str(), asked[0].reason.as_str()), (1, "Tablet", "Let Dora in"));
+    anna.admin_key().answer(&asked[0], true)?;
+    tablet.sync(&[])?;
+    assert_eq!(access(&tablet), AdminAccess::Open);
+    anna.admin_key().open(&sheet.code)?;
+    assert_eq!(access(&anna), AdminAccess::Open);
+
+    // All devices are lost, and two people help.
+    assert_eq!(anna.recovery().contacts()?, None);
+    anna.recovery().set_contacts(&["Ben Miller/Acme", "Cleo Jones/Acme"])?;
+    let p = anna.recovery().protection()?;
+    assert!(p.has_contacts && !p.has_sheet && p.is_protected);
+    ben.sync(&[])?;
+    cleo.sync(&[])?;
+    assert_eq!(ben.recovery().people_to_help()?, ["cn=Anna Smith/o=Acme"]);
+    let help = [ben.recovery().help("Anna Smith/Acme")?, cleo.recovery().help("Anna Smith/Acme")?];
+    // A server lets one address ask only ten times in a minute.
+    let mut back = Tenant::recover(dir.at("back"), "secret", "New phone", &help, None);
+    if back.as_ref().is_err_and(|e| e.to_string().contains("429")) {
+        sleep(Duration::from_secs(60));
+        back = Tenant::recover(dir.at("back"), "secret", "New phone", &help, None);
+    }
+    let back = back?;
+    let back = back.unwrap_or_else(|| enter(&dir, "back", None));
+    assert_eq!(read(&back), ["A", "B", "C", "D", "E"]);
+    assert!(back.recovery().contacts()?.is_some_and(|c| c.names.len() == 2 && c.is_active));
+    back.recovery().remove_contacts()?;
+    assert!(!back.recovery().create_sheet("my first school")?.is_empty() && back.recovery().protection()?.has_sheet);
+    back.recovery().remove_sheets()?;
+    drop(back);
+
     // Groups and rights.
     let administration = anna.administration();
     administration.add_to_group("Editors", &["Ben Miller/Acme"])?;

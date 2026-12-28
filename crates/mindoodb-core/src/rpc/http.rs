@@ -1,15 +1,12 @@
 //! The same requests as over HTTP, for clients that talk to a server directly and for the
 //! server that answers them. Both sides use one table, so neither the client nor the
 //! server's rules know which way a request came.
-use super::{bytes, line_to, mark_bytes, plain, read_bytes, Call, Refused, Scope, Stream};
+use super::{bytes, line_to, mark_bytes, plain, read_bytes, Call, Refused, Scope};
 use crate::framing::{put_chunk, put_json, Reader, GET_FORMAT};
 use crate::invitations::escape;
-use crate::transport::{self, Answer};
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use crate::transport::Answer;
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
-use std::io::Read;
-use std::sync::Arc;
-use std::time::Duration;
 
 /// Operations on a store of a server: name, parameters after the token, and the field that
 /// holds the result over HTTP.
@@ -186,9 +183,9 @@ pub fn feed_event(event: &str) -> Option<Value> {
 
 // ---- for the client
 
-struct Target<'a> {
-    server: &'a str,
-    parts: Vec<String>,
+pub(super) struct Target<'a> {
+    pub server: &'a str,
+    pub parts: Vec<String>,
     query: Vec<(&'a str, String)>,
 }
 fn unescape(s: &str) -> String {
@@ -200,19 +197,19 @@ fn unescape(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
-fn target(url: &str) -> Target<'_> {
+pub(super) fn target(url: &str) -> Target<'_> {
     let (all, query) = url.split_once('?').unwrap_or((url, ""));
     let (server, path) = all.split_once('/').unwrap_or((all, ""));
     let query = query.split('&').filter_map(|p| p.split_once('=')).map(|(k, v)| (k, unescape(v))).collect();
     Target { server, parts: path.split('/').map(unescape).collect(), query }
 }
-fn token_of(auth: Option<&str>) -> Value {
+pub(super) fn token_of(auth: Option<&str>) -> Value {
     auth.and_then(|a| a.strip_prefix("Bearer ")).unwrap_or_default().into()
 }
 fn answer(status: u16, body: &Value) -> Answer {
     Answer { status, body: body.to_string().into_bytes(), retry_after: None }
 }
-fn refused(e: anyhow::Error) -> Result<Answer> {
+pub(super) fn refused(e: anyhow::Error) -> Result<Answer> {
     let r = e.downcast::<Refused>()?;
     let says = |s: &str| r.message.contains(s);
     let status = r.status.unwrap_or(match r.kind.as_deref() {
@@ -342,57 +339,6 @@ fn unpack(body: &[u8]) -> Result<(Value, Vec<Value>)> {
         entries.push(e);
     }
     Ok((head["dbId"].take(), entries))
-}
-
-/// The events of a server.
-pub(crate) fn open_feed(url: &str, query: &[(&str, String)], auth: &str) -> Result<transport::Stream> {
-    let to = target(url);
-    let parts: Vec<&str> = to.parts.iter().map(String::as_str).collect();
-    let (method, scope) = match parts[..] {
-        ["system", "peer", "events"] => ("peer.subscribeEvents", Scope::default()),
-        [tenant, "sync", kind, "events"] => {
-            let db = query.iter().find(|(k, _)| *k == "dbId").map(|(_, v)| v.clone());
-            ("subscribeToChanges", Scope { tenant_id: Some(tenant.into()), db_id: db, store_kind: Some(kind.into()) })
-        }
-        _ => return Err(anyhow!("{url} has no events")),
-    };
-    match line_to(to.server)?.listen(method, json!([token_of(Some(auth))]), &scope) {
-        Ok(s) => {
-            let now = b"event: hello\ndata: {}\n\n".to_vec();
-            Ok(transport::Stream { status: 200, is_events: true, body: Box::new(Events { stream: s, now, at: 0 }) })
-        }
-        Err(e) => {
-            let a = refused(e)?;
-            Ok(transport::Stream { status: a.status, is_events: false, body: Box::new(std::io::Cursor::new(a.body)) })
-        }
-    }
-}
-/// Frames as server-sent events.
-struct Events {
-    stream: Arc<dyn Stream>,
-    now: Vec<u8>,
-    at: usize,
-}
-impl Read for Events {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.at == self.now.len() {
-            let frame = self.stream.recv(Some(Duration::from_secs(90))).map_err(std::io::Error::other)?;
-            let Some(frame) = frame else { return Ok(0) };
-            let v: Value = serde_json::from_slice(&frame).unwrap_or_default();
-            let is_change = v["dbId"].is_string() && v["storeKind"].is_string();
-            self.now = if is_change { format!("event: change\ndata: {v}\n\n") } else { ":\n\n".into() }.into_bytes();
-            self.at = 0;
-        }
-        let n = buf.len().min(self.now.len() - self.at);
-        buf[..n].copy_from_slice(&self.now[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
-    }
-}
-impl Drop for Events {
-    fn drop(&mut self) {
-        self.stream.close();
-    }
 }
 
 #[cfg(test)]

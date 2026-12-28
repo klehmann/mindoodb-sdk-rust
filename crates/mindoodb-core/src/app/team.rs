@@ -12,6 +12,7 @@ use crate::trust::DIRECTORY_DB;
 use crate::user::PrivateUserId;
 use crate::{names, Identity};
 use anyhow::{bail, ensure, Context, Result};
+use std::sync::Arc;
 
 /// Somebody who asks to join.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,13 +31,13 @@ pub struct JoinRequest {
 }
 
 impl App {
-    fn as_admin(&self) -> Result<(&Identity, String)> {
-        Ok((self.admin().context("only an administrator can do this")?, self.server().context("no server is set")?))
+    fn as_admin(&self) -> Result<(Arc<Identity>, String)> {
+        Ok((self.need_admin()?, self.server().context("no server is set")?))
     }
     /// Puts the tenant on a server, which `sync` uses from now on. `user` is the identity file of
     /// somebody who may create tenants there, with its password. None if anybody may.
     pub fn publish(&self, url: &str, user: Option<(&str, &str)>) -> Result<()> {
-        let admin = self.admin().context("only an administrator can do this")?;
+        let admin = &*self.need_admin()?;
         let user = user
             .map(|(file, password)| serde_json::from_str::<PrivateUserId>(file).context("this is not an identity file")?.unlock(password));
         let user = user.transpose()?;
@@ -50,6 +51,7 @@ impl App {
     /// link is taken for them.
     pub fn invite(&self, label: Option<&str>, days: u32, person: Option<&str>) -> Result<String> {
         let (admin, server) = self.as_admin()?;
+        let admin = &*admin;
         let until = crate::now_ms() + i64::from(days.max(1)) * 86_400_000;
         let person = person.map(super::full_name).transpose()?;
         let rows: Vec<_> = person.iter().map(|p| NewRow { username: Some(p), ..Default::default() }).collect();
@@ -63,6 +65,7 @@ impl App {
     }
     fn received(&self) -> Result<Vec<Received>> {
         let (admin, server) = self.as_admin()?;
+        let admin = &*admin;
         self.tenant.sync_join_requests(&server, admin)?;
         self.tenant.join_requests(admin, false)
     }
@@ -99,6 +102,7 @@ impl App {
     pub fn decide_join_request(&self, id: &str, accept: bool) -> Result<()> {
         if crate::uri::is_uri(id) {
             let (admin, server) = self.as_admin()?;
+            let admin = &*admin;
             if !accept {
                 return Ok(());
             }
@@ -111,6 +115,7 @@ impl App {
         }
         let request = self.received()?.into_iter().find(|r| r.doc_id == id).context("this request is not waiting any more")?;
         let (admin, server) = self.as_admin()?;
+        let admin = &*admin;
         if accept {
             let admit = Admit { server_url: Some(&server), allow_self_grant: true, ..Default::default() };
             let done = self.tenant.admit_join_requests(admin, &[request], &admit)?;

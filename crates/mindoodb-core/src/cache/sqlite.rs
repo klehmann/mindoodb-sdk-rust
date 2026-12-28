@@ -1,7 +1,7 @@
 use super::CacheStore;
 use crate::disk;
 use crate::lock::{Mutex, MutexGuard};
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,7 +20,6 @@ impl SqliteCache {
             true => Some(disk::lock(path)?.context("somebody has it open")?),
             false => None,
         };
-        ensure!(disk::has_room()? || disk::exists(path), "there is no room for {}", path.display());
         if let Ok(cache) = Self::new(Connection::open(path)?, None) {
             return Ok(Self(cache.0, lock));
         }

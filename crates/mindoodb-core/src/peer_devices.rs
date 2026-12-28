@@ -5,15 +5,15 @@
 //! learn who talks to whom. Any member can write any record. It counts only if its id
 //! and its content name the key that created it, and that key still has access.
 //!
-//! Known gap, as in the TypeScript version: a member can take the id of another
-//! device first. Its record is refused, but the real device cannot write its own.
+//! Servers refuse a record that another key signed. If an older one took it, the device
+//! that finds its id taken adds something random to it, which counts just the same.
 use crate::crypto::fingerprint;
 use crate::db::Db;
 use crate::doc::Document;
 use crate::keys::DEFAULT_KEY;
 use crate::rights::USER_DIRECTORY_DB;
 use crate::trust::norm;
-use crate::{clock, Tenant};
+use crate::{clock, ids, EntryMeta, Tenant};
 use anyhow::Result;
 use serde_json::{json, Value};
 
@@ -40,12 +40,46 @@ pub fn peer_device_id(signing_public_key: &str) -> String {
     format!("{PREFIX}_{}", fingerprint(signing_public_key).replace(':', ""))
 }
 
+/// Whether the device with this key may use the id.
+fn is_id_of(id: &str, signing_public_key: &str) -> bool {
+    id.strip_prefix(&peer_device_id(signing_public_key)).is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+}
+/// Why a server or another device does not take an entry of the user directory: only a device
+/// itself makes its record. For that nothing has to be decrypted.
+pub fn refuse_peer_device(m: &EntryMeta) -> Option<&'static str> {
+    let is_new_record = m.entry_type == "doc_create" && m.doc_id.strip_prefix(PREFIX).is_some_and(|rest| rest.starts_with('_'));
+    let is_foreign = is_new_record && !is_id_of(&m.doc_id, &m.created_by_public_key);
+    is_foreign.then_some("only the device itself can create its peer-device record")
+}
+
 impl Tenant {
+    /// The records this device made, and whether somebody else has the usual id.
+    fn own_peer_records(&self, db: &Db) -> Result<(Vec<String>, bool)> {
+        let key = &self.who.signing_public_pem;
+        let (usual, mut own, mut is_taken) = (peer_device_id(key), vec![], false);
+        let others = db.list(&[&usual])?.into_iter().map(|d| d.id).filter(|id| *id != usual);
+        for id in std::iter::once(usual.clone()).chain(others) {
+            match db.first_entry(&id)? {
+                Some(m) if norm(&m.created_by_public_key) == norm(key) => own.push(id),
+                Some(_) => is_taken |= id == usual,
+                None => {}
+            }
+        }
+        Ok((own, is_taken))
+    }
     /// Writes nothing if it is known already: every change is synced to all others.
     pub fn publish_peer_device(&self, endpoint_id: &str, label: Option<&str>) -> Result<Document> {
         let db = self.open_db(USER_DIRECTORY_DB)?;
         let key = &self.who.signing_public_pem;
-        let id = peer_device_id(key);
+        let (own, is_taken) = self.own_peer_records(&db)?;
+        let id = own.into_iter().next().unwrap_or_else(|| {
+            let usual = peer_device_id(key);
+            if is_taken {
+                format!("{usual}_{}", ids::object_id())
+            } else {
+                usual
+            }
+        });
         let mut doc = match db.find(&id)? {
             Some(d) => d,
             None => db.create_as(&self.who, Some(&id), DEFAULT_KEY, &[])?,
@@ -66,11 +100,13 @@ impl Tenant {
         Ok(doc)
     }
     pub fn remove_peer_device(&self) -> Result<()> {
-        let (db, id) = (self.open_db(USER_DIRECTORY_DB)?, peer_device_id(&self.who.signing_public_pem));
-        match db.find(&id)? {
-            Some(_) => db.delete(&id),
-            None => Ok(()),
+        let db = self.open_db(USER_DIRECTORY_DB)?;
+        for id in self.own_peer_records(&db)?.0 {
+            if db.find(&id)?.is_some() {
+                db.delete(&id)?;
+            }
         }
+        Ok(())
     }
     /// None if it does not count.
     pub fn check_peer_device(&self, doc: &Document) -> Result<Option<PeerDevice>> {
@@ -81,7 +117,7 @@ impl Tenant {
         let text = |k: &str| v[k].as_str().unwrap_or_default();
         let (key, endpoint_id) = (text("signingPublicKey"), text("irohEndpointId").trim().to_lowercase());
         let is_endpoint = endpoint_id.len() == 64 && endpoint_id.bytes().all(|b| b.is_ascii_hexdigit());
-        if v["type"] != TYPE || !is_endpoint || key.is_empty() || peer_device_id(key) != doc.id {
+        if v["type"] != TYPE || !is_endpoint || key.is_empty() || !is_id_of(&doc.id, key) {
             return Ok(None);
         }
         let made_by = db.creator(&doc.id)?;

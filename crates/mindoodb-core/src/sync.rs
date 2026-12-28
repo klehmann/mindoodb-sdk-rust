@@ -11,8 +11,7 @@ use crate::guest::GuestRefused;
 use crate::invitations::escape;
 use crate::lock::Mutex;
 use crate::login::Token;
-#[cfg(not(target_family = "wasm"))]
-use crate::rpc::{Locator, MAX_FRAME};
+use crate::rpc::{connects_later, Locator, NotYet, MAX_FRAME};
 use crate::store::{Cursor, Store};
 use crate::tenant::Kind;
 use crate::transfer::{self, AccessDenied, Ack, Head, InvalidToken, Options, Outcome, Peer, RateLimited, Scan, SignInRefused, TooLarge};
@@ -229,7 +228,7 @@ impl HttpClient {
         let signature = b64(&self.who.sign(&challenge_bytes(challenge)?));
         let r = post("authenticate", json!({ "challenge": challenge, "signature": signature }))?;
         let token = r["token"].as_str().ok_or_else(|| anyhow!("login failed: {r}"))?;
-        let until = Token::peek(token).map_or_else(|_| now() + 60 * 60_000, |t| t.exp * 1000);
+        let until = Token::peek(token).map_or_else(|_| now() + 60 * 60_000, |t| t.exp.saturating_mul(1000));
         Ok(known.insert((token.into(), until)).0.clone())
     }
     /// Runs `f` with a token, and again with a new one if the server refuses it.
@@ -254,7 +253,7 @@ impl HttpClient {
     /// Asks again if the request does not get through or the server has a problem, but
     /// not if it has decided.
     fn patiently(&self, attempts: u32, ask: impl Fn() -> Result<Answer>) -> Result<Answer> {
-        let attempts = if cfg!(target_family = "wasm") { 1 } else { attempts };
+        let attempts = if connects_later() { 1 } else { attempts };
         let mut n = 0;
         loop {
             let answer = {
@@ -272,7 +271,7 @@ impl HttpClient {
                     return Ok(a);
                 }
                 Ok(a) if a.status < 500 || n >= attempts => return Ok(a),
-                Err(e) if n >= attempts => return Err(e),
+                Err(e) if n >= attempts || e.is::<NotYet>() => return Err(e),
                 _ => std::thread::sleep(Duration::from_secs(1 << (n - 1).min(5))),
             }
         }
@@ -346,20 +345,27 @@ impl HttpClient {
         Ok(serde_json::from_value(self.sync("planAttachmentReadByWalkingMetadata", body)?["plan"].take())?)
     }
     /// The largest request the server takes, if it says so.
-    fn limit(&self) -> Option<usize> {
-        *self.shared.limit.get_or_init(|| {
-            let url = format!("{}/.well-known/mindoodb-server-info", origin(&self.base)?);
-            let a = self.patiently(1, || self.http.get(&url, None)).ok().filter(Answer::is_ok)?;
+    fn limit(&self) -> Result<Option<usize>> {
+        if let Some(known) = self.shared.limit.get() {
+            return Ok(*known);
+        }
+        let ask = || self.http.get(&format!("{}/.well-known/mindoodb-server-info", origin(&self.base).unwrap_or_default()), None);
+        let answer = match self.patiently(1, ask) {
+            Err(e) if e.is::<NotYet>() => return Err(e),
+            a => a.ok(),
+        };
+        let find = || {
+            let a = answer.filter(Answer::is_ok)?;
             let info: Value = serde_json::from_slice(&a.body).ok()?;
             let bytes = info["maxJsonRequestBodyBytes"].as_u64().filter(|n| *n > 0).map(|n| n as usize);
             let bytes = bytes.or_else(|| size(info["maxJsonRequestBodyLimit"].as_str()?));
-            #[cfg(not(target_family = "wasm"))]
             if Locator::is_one(&self.base) {
                 // Entries are longer there, as text.
                 return Some(bytes.unwrap_or(MAX_FRAME).min(MAX_FRAME) / 10 * 7);
             }
             bytes
-        })
+        };
+        Ok(*self.shared.limit.get_or_init(find))
     }
     /// One operation of the protocol, with its fields.
     pub fn sync(&self, op: &str, body: Value) -> Result<Value> {
@@ -376,6 +382,9 @@ impl HttpClient {
     /// The same request later gets its answer from this one. Nothing happens if it cannot be asked now.
     #[cfg(target_family = "wasm")]
     fn ahead(&self, op: &str, body: Value) {
+        if Locator::is_one(&self.base) {
+            return;
+        }
         let (Ok(token), Ok(_pass)) = (self.token(None), self.shared.gate.enter()) else { return };
         let url = format!("{}/{}", self.base, self.path(op));
         crate::transport::ahead(url, &format!("Bearer {token}"), self.named(body).to_string());
@@ -437,9 +446,12 @@ impl std::fmt::Display for Failed {
 impl std::error::Error for Failed {}
 
 /// Whether the server could not be reached or the connection broke.
-#[cfg(not(target_family = "wasm"))]
 pub fn is_network_error(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.is::<std::io::Error>() || c.is::<ureq::Error>())
+    #[cfg(not(target_family = "wasm"))]
+    if e.chain().any(|c| c.is::<ureq::Error>()) {
+        return true;
+    }
+    e.chain().any(|c| c.is::<std::io::Error>())
 }
 
 /// How a server talks to another one that trusts it. One sign-in is good for all tenants
@@ -566,7 +578,6 @@ impl HttpClient {
 
 impl Peer for HttpClient {
     fn identity(&self) -> Result<String> {
-        #[cfg(not(target_family = "wasm"))]
         if let Some((server, tenant)) = self.base.split_once('/').filter(|(s, _)| Locator::is_one(s)) {
             // A server has many tickets in the course of time, but one key.
             return Ok(format!("{}/{tenant}/{}/{}", Locator::parse(server)?.name(), self.db, self.kind.name()));
@@ -642,7 +653,7 @@ impl Peer for HttpClient {
             f.ends.push((e.meta.id, f.bytes.len()));
         }
         let mut ack = Ack::default();
-        self.put_frames(&f, 0..f.ends.len(), self.limit(), &mut ack)?;
+        self.put_frames(&f, 0..f.ends.len(), self.limit()?, &mut ack)?;
         // Only for what was sent, and only genuine ones.
         ack.receipts.retain(|m| sent.contains(&m.id) && m.verify_witness(&self.db));
         ack.rejected.retain(|r| sent.contains(&r.id));

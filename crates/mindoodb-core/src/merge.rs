@@ -3,9 +3,8 @@
 //! elsewhere. Nobody has signed those yet, so whoever hands them in here is their author.
 use crate::db::Db;
 use crate::doc::Document;
-use crate::edit;
+use crate::{edit, foreign, plan};
 use anyhow::{ensure, Context, Result};
-use automerge::Change;
 
 impl Document {
     /// Everything about it, for `AutoCommit::load` or `Automerge.load`.
@@ -15,8 +14,10 @@ impl Document {
     /// The changes that somebody at `heads` does not have, each before those that build on it.
     pub fn changes_since(&mut self, heads: &[String]) -> Result<Vec<Vec<u8>>> {
         let heads = edit::heads(heads)?;
-        ensure!(heads.iter().all(|h| self.am.get_change_by_hash(h).is_some()), "the document has never been at these heads");
-        Ok(self.am.get_changes(&heads).iter().map(|c| c.raw_bytes().to_vec()).collect())
+        foreign::guarded(|| {
+            ensure!(heads.iter().all(|h| self.am.get_change_by_hash(h).is_some()), "the document has never been at these heads");
+            Ok(self.am.get_changes(&heads).iter().map(|c| c.raw_bytes().to_vec()).collect())
+        })
     }
 }
 
@@ -32,14 +33,14 @@ impl Db<'_> {
         self.check_fixed_rules(who, "doc_change", &doc.id, None)?;
         let keys = self.ring([doc.key_id()])?;
         let (before, was) = (doc.am.get_heads(), doc.last_modified);
-        let mut entries = vec![];
+        let (mut entries, mut usable) = (vec![], true);
         let mut take = |c: &[u8]| -> Result<()> {
-            let c = Change::from_bytes(c.to_vec()).context("not an Automerge change")?;
+            let c = foreign::change(c).context("not an Automerge change")?;
             if doc.am.get_change_by_hash(&c.hash()).is_some() {
                 return Ok(());
             }
             let at = doc.am.get_heads();
-            doc.am.apply_changes([c.clone()])?;
+            foreign::guarded(|| Ok(doc.am.apply_changes([c.clone()])?)).inspect_err(|_| usable = false)?;
             ensure!(doc.am.get_change_by_hash(&c.hash()).is_some(), "change {} builds on changes that are not here", c.hash());
             entries.push(doc.entry("doc_change", self.by(&keys, who), c, crate::clock::now())?);
             self.check_rules(who, "doc_change", doc, Some(&at), false)
@@ -47,6 +48,14 @@ impl Db<'_> {
         let done = changes.iter().try_for_each(|c| take(c.as_ref())).and_then(|()| self.put(&entries));
         if let Err(e) = done {
             doc.last_modified = was;
+            if !usable {
+                // What is left of it is worth nothing.
+                let ids: Vec<String> = before.iter().filter_map(|h| doc.entry_ids.get(&h.to_string()).cloned()).collect();
+                let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                let again = self.load_some(&doc.id, |all| plan::up_to(all, &ids))?;
+                *doc = again.with_context(|| format!("document {} not found", doc.id))?;
+                return Err(e);
+            }
             return doc.back_to(&before).and(Err(e));
         }
         if !entries.is_empty() {

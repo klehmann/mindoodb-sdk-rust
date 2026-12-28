@@ -6,7 +6,7 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::{presets, Connection as Quic, PortmapperConfig, RecvStream, RelayMode, SendStream};
-use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
 use iroh_tickets::endpoint::EndpointTicket;
 use mindoodb_core::app::App;
 use mindoodb_core::crypto::{random, unb64};
@@ -23,6 +23,7 @@ use tokio::time::timeout;
 
 #[cfg(target_os = "android")]
 mod android;
+mod frames;
 mod near;
 pub use near::SERVICE;
 use near::{Around, Near};
@@ -91,6 +92,7 @@ pub struct IrohEndpoint {
     near: std::sync::Mutex<Option<Near>>,
     incoming: std::sync::Mutex<mpsc::Receiver<Arc<dyn Stream>>>,
     reach: Reach,
+    relay: Option<RelayUrl>,
     // Last, for the rest needs it.
     rt: Own,
 }
@@ -116,6 +118,10 @@ fn aside(f: impl FnOnce() + Send) {
         f();
     }
 }
+/// As `start`, with a relay of one's own, see `IrohEndpoint::bind_at`.
+pub fn start_at(app: &Arc<App>, relay: &str, label: &str) -> Result<()> {
+    app.start_direct(Arc::new(IrohEndpoint::bind_at(app.endpoint_key(), relay)?), label)
+}
 /// Other devices of the tenant can sync with this one, and this one with them. `label` is what
 /// people call it. Without the search for devices nearby, those are still reached over the internet.
 pub fn start(app: &Arc<App>, reach: Reach, label: &str) -> Result<()> {
@@ -128,6 +134,15 @@ pub fn start(app: &Arc<App>, reach: Reach, label: &str) -> Result<()> {
 }
 impl IrohEndpoint {
     pub fn bind(key: [u8; 32], reach: Reach) -> Result<Self> {
+        Self::bind_with(key, reach, None)
+    }
+    /// With this relay instead of those of n0, for example `https://relay.example.com`. All that connect with each other have
+    /// to use it. Nobody else is asked for anything.
+    pub fn bind_at(key: [u8; 32], relay: &str) -> Result<Self> {
+        let relay = relay.parse().map_err(|e| anyhow!("{relay} is not the address of a relay: {e}"))?;
+        Self::bind_with(key, Reach::Everywhere, Some(relay))
+    }
+    fn bind_with(key: [u8; 32], reach: Reach, relay: Option<RelayUrl>) -> Result<Self> {
         #[cfg(target_os = "android")]
         android::prepare();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name("iroh").enable_all().build()?;
@@ -139,7 +154,10 @@ impl IrohEndpoint {
                 b.portmapper_config(PortmapperConfig::Disabled)
             };
             let b = match reach {
-                Reach::Everywhere => iroh::Endpoint::builder(presets::N0),
+                Reach::Everywhere => match &relay {
+                    Some(url) => alone().relay_mode(RelayMode::Custom(url.clone().into())),
+                    None => iroh::Endpoint::builder(presets::N0),
+                },
                 Reach::Network => alone(),
                 Reach::Machine => {
                     let local = (std::net::Ipv4Addr::LOCALHOST, 0);
@@ -170,6 +188,7 @@ impl IrohEndpoint {
             around,
             near: None.into(),
             reach,
+            relay,
             incoming: rx.into(),
             rt: Own(Some(rt)),
         })
@@ -232,7 +251,10 @@ impl Endpoint for IrohEndpoint {
         let patience = if to.ticket.is_empty() { CONNECT_DEVICE } else { CONNECT };
         let addr = match to.endpoint_id {
             // Name servers and `locate` know the rest.
-            Some(id) if to.ticket.is_empty() => id.parse::<EndpointId>().map_err(|e| anyhow!("not an endpoint id: {e}"))?.into(),
+            Some(id) if to.ticket.is_empty() => {
+                let addr = EndpointAddr::new(id.parse().map_err(|e| anyhow!("not an endpoint id: {e}"))?);
+                self.relay.iter().fold(addr, |a, relay| a.with_relay_url(relay.clone()))
+            }
             _ => {
                 let ticket: EndpointTicket = to.ticket.parse().map_err(|e| anyhow!("not a valid ticket: {e}"))?;
                 ticket.endpoint_addr().clone()
@@ -283,41 +305,14 @@ impl Bi {
         Self { rt: Handle::current(), send, recv, closed: watch::channel(false).0, peer: peer.into() }
     }
 }
-/// None at the end of the stream, if it does not come in the middle of a frame.
-async fn frame(s: &mut RecvStream) -> Result<Option<Vec<u8>>> {
-    let (mut head, mut have) = ([0; 4], 0);
-    while have < 4 {
-        match s.read(&mut head[have..]).await.map_err(|e| broken(e.to_string()))? {
-            Some(n) => have += n,
-            None if have == 0 => return Ok(None),
-            None => return Err(broken("Iroh stream closed")),
-        }
-    }
-    let size = u32::from_be_bytes(head) as usize;
-    ensure!(size <= MAX_FRAME, "Iroh frame too large: {size}");
-    // Memory only for what has arrived: anybody can announce a lot.
-    let mut out = vec![];
-    while out.len() < size {
-        let at = out.len();
-        out.resize(size.min(at + (64 << 10)), 0);
-        let n = s.read(&mut out[at..]).await.map_err(|e| broken(e.to_string()))?;
-        out.truncate(at + n.ok_or_else(|| broken("Iroh stream closed"))?);
-    }
-    Ok(Some(out))
-}
 impl Stream for Bi {
     fn send(&self, frame: &[u8]) -> Result<()> {
-        ensure!(frame.len() <= MAX_FRAME, "Iroh frame too large: {}", frame.len());
         let mut closed = self.closed.subscribe();
         self.rt.block_on(async {
             let mut s = self.send.lock().await;
-            let all = async {
-                s.write_all(&(frame.len() as u32).to_be_bytes()).await?;
-                s.write_all(frame).await
-            };
             tokio::select! {
                 _ = closed.wait_for(|c| *c) => Err(broken("ConnectionLost")),
-                done = timeout(SEND, all) => done.map_err(|_| broken("the other side takes nothing"))?.map_err(|e| broken(e.to_string())),
+                done = timeout(SEND, frames::write(&mut s, frame)) => done.map_err(|_| broken("the other side takes nothing"))?,
             }
         })
     }
@@ -333,7 +328,7 @@ impl Stream for Bi {
             };
             tokio::select! {
                 _ = closed.wait_for(|c| *c) => Ok(None),
-                f = frame(&mut s) => f,
+                f = frames::read(&mut s) => f,
                 _ = late => Err(broken("no answer in time")),
             }
         })

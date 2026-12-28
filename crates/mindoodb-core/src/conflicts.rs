@@ -124,6 +124,9 @@ impl Db<'_> {
     /// The conflicts a document has had. Decrypts only documents that were written
     /// apart at some time.
     pub fn conflicts(&self, doc_id: &str, search: &Search) -> Result<Conflicts> {
+        crate::foreign::guarded(|| self.find_conflicts(doc_id, search))
+    }
+    fn find_conflicts(&self, doc_id: &str, search: &Search) -> Result<Conflicts> {
         let mut out = Conflicts::default();
         let mut metas = plan::grounded(self.valid_metas(doc_id)?);
         metas.retain(EntryMeta::is_replay);
@@ -143,6 +146,7 @@ impl Db<'_> {
         for m in &metas {
             let before = am.get_heads();
             if let Some(change) = self.read(&keys, m)? {
+                crate::foreign::check(&change)?;
                 am.load_incremental(&change)?;
             }
             let after = am.get_heads();

@@ -163,9 +163,6 @@ fn refs(all: &[String]) -> Vec<&str> {
 }
 
 impl App {
-    fn admin_key(&self) -> Result<&Identity> {
-        self.admin().context("only an administrator can do this")
-    }
     /// The name of somebody, a group, or of all below a level, as in `*/Sales/Acme`.
     fn member(&self, name: &str) -> Result<String> {
         let name = name.trim();
@@ -181,7 +178,7 @@ impl App {
         all.iter().map(|n| self.member(n)).collect()
     }
     /// The name under which the directory has somebody.
-    fn known(&self, name: &str) -> Result<String> {
+    pub(super) fn known(&self, name: &str) -> Result<String> {
         let known = |n: &str| Ok::<_, anyhow::Error>(!self.tenant.grants(n)?.is_empty());
         if known(name)? {
             return Ok(name.into());
@@ -238,13 +235,33 @@ impl App {
     /// from them counts. What a device has it keeps, unless it shall `wipe` it: then it deletes the tenant when it
     /// connects next.
     pub fn remove_member(&self, name: &str, device: Option<&str>, wipe: bool) -> Result<()> {
-        let (admin, name) = (self.admin_key()?, self.known(name)?);
+        let (admin, name) = (self.need_admin()?, self.known(name)?);
+        let admin = &*admin;
         let found = self.chosen(&name, device)?;
         let this = norm(&self.tenant.who.signing_public_pem);
         ensure!(found.iter().all(|k| norm(k) != this), "this is the device you are working with");
+        if device.is_some() {
+            self.keep_others(admin, &name, &found)?;
+        }
         let mut marked = self.tenant.profile(&name)?.wipe;
         marked.extend(found.iter().filter(|_| wipe).cloned());
         self.tenant.update_user(admin, &name, &UserChange { revoke: &refs(&found), wipe: Some(&refs(&marked)), ..Default::default() })
+    }
+    /// Devices that a person added themselves count only as long as an administrator let one in. If the last of those
+    /// goes, for example the one that founded the tenant, the others take its place.
+    fn keep_others(&self, admin: &Identity, name: &str, gone: &[String]) -> Result<()> {
+        let stays = |d: &Device| gone.iter().all(|k| norm(k) != norm(&d.signing_public_key));
+        if self.tenant.user_devices(name)?.iter().any(stays) {
+            return Ok(());
+        }
+        let rescue: Vec<String> = self.tenant.rescue_signing_keys()?.into_iter().map(|(_, k)| norm(&k)).collect();
+        let mut others = self.tenant.certified_devices(name)?;
+        others.retain(|d| stays(d) && !rescue.contains(&norm(&d.signing_public_key)));
+        if others.is_empty() {
+            Ok(())
+        } else {
+            self.tenant.add_devices(admin, name, &others)
+        }
     }
     /// Signing keys.
     fn chosen(&self, name: &str, device: Option<&str>) -> Result<Vec<String>> {
@@ -255,7 +272,8 @@ impl App {
     }
     /// Not to delete the tenant any more, as long as the device has not connected.
     pub fn cancel_wipe(&self, name: &str, device: Option<&str>) -> Result<()> {
-        let (admin, name) = (self.admin_key()?, self.known(name)?);
+        let (admin, name) = (self.need_admin()?, self.known(name)?);
+        let admin = &*admin;
         let found = self.chosen(&name, device)?;
         self.tenant.cancel_wipe(admin, &name, &refs(&found))
     }
@@ -269,14 +287,14 @@ impl App {
     /// Makes the group if there is none. Members can be people, groups, or all below a level as in `*/Acme`.
     pub fn add_to_group(&self, group: &str, members: &[&str]) -> Result<()> {
         ensure!(!group.trim().is_empty() && !group.contains('/'), "\"{group}\" cannot be the name of a group");
-        self.tenant.add_to_group(self.admin_key()?, group, &refs(&self.full_names(members)?))
+        self.tenant.add_to_group(&*self.need_admin()?, group, &refs(&self.full_names(members)?))
     }
     pub fn remove_from_group(&self, group: &str, members: &[&str]) -> Result<()> {
-        self.tenant.remove_from_group(self.admin_key()?, group, &refs(&self.full_names(members)?))
+        self.tenant.remove_from_group(&*self.need_admin()?, group, &refs(&self.full_names(members)?))
     }
     /// Rules that name it stay.
     pub fn delete_group(&self, group: &str) -> Result<()> {
-        self.tenant.delete_group(self.admin_key()?, group)
+        self.tenant.delete_group(&*self.need_admin()?, group)
     }
 
     // ---- rights
@@ -297,7 +315,7 @@ impl App {
     /// What people may do where no rule says otherwise. Without a database it is for all of them, and switches limits
     /// on: only then those of a database and rules count. The tenant's own databases, with people and rights, stay open. None switches them off, or lets a database be like the others.
     pub fn set_access(&self, db: Option<&str>, access: Option<&Access>) -> Result<()> {
-        let admin = self.admin_key()?;
+        let admin = &*self.need_admin()?;
         ensure!(db.is_none_or(|d| !d.is_empty() && !d.contains('*')), "limits are for one database or for all");
         let Some(a) = access else {
             return match db {
@@ -346,7 +364,7 @@ impl App {
     /// Adds a rule, or replaces the one with this id. Returns the id. Rules count as soon as the tenant has limits,
     /// see `set_access`: so they can be made in peace before.
     pub fn set_rule(&self, r: &AccessRule) -> Result<String> {
-        let admin = self.admin_key()?;
+        let admin = &*self.need_admin()?;
         let id = if r.id.is_empty() { ids::object_id() } else { r.id.clone() };
         let people = self.full_names(&refs(&r.people))?;
         let conditions = r.conditions.as_ref();
@@ -372,7 +390,7 @@ impl App {
         Ok(id)
     }
     pub fn delete_rule(&self, id: &str) -> Result<()> {
-        self.tenant.delete_rule(self.admin_key()?, id)
+        self.tenant.delete_rule(&*self.need_admin()?, id)
     }
     /// Whether the person at this device may do it, without doing it. For `Create` with the `fields` of the
     /// document, for others with its `id`, and for `Change` with the fields that change. Without them
@@ -430,6 +448,24 @@ impl App {
             Request::Rules => json(self.rules()?),
             Request::SetRule { rule } => json(self.set_rule(&rule)?),
             Request::DeleteRule { id } => json(self.delete_rule(&id)?),
+            Request::AdminKey => json(self.admin_key()?),
+            Request::ShareAdminKey => json(self.share_admin_key()?),
+            Request::AskForAdminKey { reason } => json(self.ask_for_admin_key(&reason)?),
+            Request::OpenAdminKey { code } => json(self.open_admin_key(&code)?),
+            Request::LockAdminKey => {
+                self.lock_admin_key();
+                json(())
+            }
+            Request::AdminKeyRequests => json(self.admin_key_requests()?),
+            Request::AnswerAdminKey { id, allow } => json(self.answer_admin_key_request(&id, allow)?),
+            Request::RecoveryContacts => json(self.recovery_contacts()?),
+            Request::SetRecoveryContacts { members } => json(self.set_recovery_contacts(&refs(&members))?),
+            Request::RemoveRecoveryContacts => json(self.remove_recovery_contacts()?),
+            Request::PeopleToHelp => json(self.people_to_help()?),
+            Request::HelpToRecover { name } => json(self.help_to_recover(&name)?),
+            Request::CreateRecoverySheet { password } => json(self.create_recovery_sheet(&password)?),
+            Request::RemoveRecoverySheets => json(self.remove_recovery_sheets()?),
+            Request::RecoveryProtection => json(self.recovery_protection()?),
             Request::Can { operation, database, id, fields } => json(self.can(operation, &database, id.as_deref(), fields)?.allowed),
         }
     }
@@ -450,5 +486,20 @@ enum Request {
     Rules,
     SetRule { rule: AccessRule },
     DeleteRule { id: String },
+    AdminKey,
+    ShareAdminKey,
+    AskForAdminKey { reason: String },
+    OpenAdminKey { code: String },
+    LockAdminKey,
+    AdminKeyRequests,
+    AnswerAdminKey { id: String, allow: bool },
+    RecoveryContacts,
+    SetRecoveryContacts { members: Vec<String> },
+    RemoveRecoveryContacts,
+    PeopleToHelp,
+    HelpToRecover { name: String },
+    CreateRecoverySheet { password: String },
+    RemoveRecoverySheets,
+    RecoveryProtection,
     Can { operation: Operation, database: String, id: Option<String>, fields: Option<Map<String, Value>> },
 }

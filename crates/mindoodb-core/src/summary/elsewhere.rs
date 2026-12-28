@@ -161,6 +161,10 @@ impl Summary<'_> {
             return Ok(None);
         }
         for m in &mut metas {
+            if m.is_versioned() {
+                // Without its signature it would look older.
+                m.extra.insert("entryVersion".into(), 2.into());
+            }
             // Checked, and long.
             m.signature.clear();
             m.created_by_public_key.clear();
