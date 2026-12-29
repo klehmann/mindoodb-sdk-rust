@@ -29,8 +29,11 @@ mod database;
 mod draft;
 mod edit;
 mod error;
+mod guests;
+mod keys;
 mod live;
 mod navigator;
+mod provisioning;
 mod query;
 mod recovery;
 mod tenant;
@@ -38,16 +41,24 @@ mod values;
 mod view;
 
 pub use admin_key::{AdminAccess, AdminKey, AdminKeyRequest, AdminKeySheet, AdminKeyState};
-pub use administration::{Access, AccessRule, Administration, Member, MemberDevice, MemberGroup, Operation};
+pub use administration::{
+    Access, AccessOperation, AccessRule, Admin, AdminRequest, AdminStatus, Administration, GroupMail, Member, MemberDevice, MemberGroup, Purge,
+    TeamMailbox, TrustedServer,
+};
 pub use database::{
     Attachment, Change, ChangedDocument, ChangedDocuments, Conflict, Copying, Database, Doc, FileWriter, History, Hit, ReadableFile,
     Reader, UnreadFile,
 };
-pub use draft::{Draft, DraftChanges, DraftDifference, DraftDocument, DraftField};
+pub use draft::{Draft, DraftChanges, DraftDifference, DraftDocument, DraftField, DraftKind};
 pub use edit::{EditableText, Edits, Place, Span};
 pub use error::{Error, Result};
+pub use guests::{
+    CreatedGuestLink, GuestAccess, GuestContent, GuestFile, GuestLink, GuestLinkInfo, GuestLinkOptions, GuestLinkUsage, GuestRefused, Guests,
+};
+pub use keys::{Keys, NamedKey};
 pub use live::{Live, Subscription};
 pub use navigator::{Children, MergedList, Navigate, Only, RowMarks, ViewNavigator, ViewUpdate};
+pub use provisioning::{Audience, Provisioning, PublishedApp, Service, SyncSetup, SyncedDatabase};
 pub use query::{field, Filter, Geo, Near, Query, Sort};
 pub use recovery::{Help, Recovery, RecoveryContacts, RecoveryProtection};
 #[cfg(feature = "direct")]

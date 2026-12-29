@@ -101,20 +101,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             team.publish(url, Some((&std::fs::read_to_string(file)?, &secret("SERVER_PASSWORD", "Password of the identity:")?)))?;
             team.sync(&["notes"])?;
         }
-        ("invite", []) => println!("{}", team.invite(None, 7)?),
+        ("invite", []) => println!("{}", team.invite(None, 7, None)?),
         ("requests", []) => {
             for request in team.join_requests()? {
                 // Whoever found the link could have asked. The code shows that it is really them.
                 let answer = ask(&format!("{} with {}. Do they see the code {}? [y/n]", request.name, request.device, request.code))?;
                 if answer == "y" {
-                    team.accept(&request)?
+                    team.decide_request(&request, true)?
                 } else {
-                    team.reject(&request)?
+                    team.decide_request(&request, false)?
                 }
             }
         }
         ("sync", []) => {
-            let done = team.sync_with(&["notes"], |p| eprint!("\r{:3.0} %", p.fraction * 100.))?;
+            let done = team.sync_with_progress(&["notes"], |p| eprint!("\r{:3.0} %", p.fraction * 100.))?;
             eprintln!();
             println!("{} received, {} sent", done.received, done.sent);
         }

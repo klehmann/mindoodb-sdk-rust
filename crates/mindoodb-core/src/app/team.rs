@@ -37,7 +37,7 @@ impl App {
     /// Puts the tenant on a server, which `sync` uses from now on. `user` is the identity file of
     /// somebody who may create tenants there, with its password. None if anybody may.
     pub fn publish(&self, url: &str, user: Option<(&str, &str)>) -> Result<()> {
-        let admin = &*self.need_admin()?;
+        let admin = &*self.need_founder()?;
         let user = user
             .map(|(file, password)| serde_json::from_str::<PrivateUserId>(file).context("this is not an identity file")?.unlock(password));
         let user = user.transpose()?;

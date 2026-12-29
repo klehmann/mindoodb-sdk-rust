@@ -155,7 +155,7 @@ const DENY: [&str; 5] = ["denyDocCreate", "denyDocChange", "denyDocDelete", "den
 const SCOPE: &str = "docReadScope";
 const OFF: &str = "disableAllAccessChecksAndPolicies";
 
-fn device_id(signing_key: &str) -> String {
+pub(super) fn device_id(signing_key: &str) -> String {
     crate::crypto::fingerprint(signing_key)
 }
 fn refs(all: &[String]) -> Vec<&str> {
@@ -466,6 +466,51 @@ impl App {
             Request::CreateRecoverySheet { password } => json(self.create_recovery_sheet(&password)?),
             Request::RemoveRecoverySheets => json(self.remove_recovery_sheets()?),
             Request::RecoveryProtection => json(self.recovery_protection()?),
+            Request::Admins => json(self.admins()?),
+            Request::RequestToBeAdmin { label, password } => json(self.request_to_be_admin(&label, &password)?),
+            Request::ReadAdminRequest { request } => json(self.read_admin_request(&request)?),
+            Request::AddAdmin { request, from } => json(self.add_admin(&request, from)?),
+            Request::EndAdmin { id, at } => json(self.end_admin(&id, at)?),
+            Request::ResumeAdmin { id } => json(self.resume_admin(&id)?),
+            Request::Keys => json(self.keys()?),
+            Request::CreateKey { id, title, comment, members } => {
+                json(self.create_key(&id, title.as_deref(), comment.as_deref(), &refs(&members))?)
+            }
+            Request::ShareKey { id, members } => json(self.share_key(&id, &refs(&members))?),
+            Request::UnshareKey { id, members } => json(self.unshare_key(&id, &refs(&members))?),
+            Request::DeleteKey { id } => json(self.delete_key(&id)?),
+            Request::DatabaseKey { database } => json(self.database_key(&database)?),
+            Request::SetDatabaseKey { database, id } => json(self.set_database_key(&database, id.as_deref())?),
+            Request::Purge { database, documents, reason } => json(self.purge(&database, &refs(&documents), reason.as_deref())?),
+            Request::Purges => json(self.purges()?),
+            Request::CancelPurge { id } => json(self.cancel_purge(&id)?),
+            Request::AllowedDatabases => json(self.allowed_databases()?),
+            Request::SetAllowedDatabases { databases } => json(self.set_allowed_databases(databases.as_deref().map(refs).as_deref())?),
+            Request::TrustedServers => json(self.trusted_servers()?),
+            Request::TrustServer { url } => json(self.trust_server(&url)?),
+            Request::DistrustServer { id } => json(self.distrust_server(&id)?),
+            Request::GuestAccess => json(self.guest_access()?),
+            Request::SetGuestAccess { access } => json(self.set_guest_access(access.as_ref())?),
+            Request::CreateGuestLink { new } => json(self.create_guest_link(&new)?),
+            Request::GuestLinks => json(self.guest_links()?),
+            Request::GuestLinkUse { id } => json(self.guest_link_use(&id)?),
+            Request::RevokeGuestLink { id } => json(self.revoke_guest_link(&id)?),
+            Request::SetGuestLinkPin { id, pin } => json(self.set_guest_link_pin(&id, &pin)?),
+            Request::Apps => json(self.apps()?),
+            Request::MyApps => json(self.my_apps()?),
+            Request::PublishApp { app } => json(self.publish_app(&app)?),
+            Request::WithdrawApp { id } => json(self.withdraw_app(&id)?),
+            Request::SyncSetups => json(self.sync_setups()?),
+            Request::MyDatabases => json(self.my_databases()?),
+            Request::PublishSyncSetup { setup } => json(self.publish_sync_setup(&setup)?),
+            Request::WithdrawSyncSetup { id } => json(self.withdraw_sync_setup(&id)?),
+            Request::GroupMails => json(self.group_mails()?),
+            Request::SetGroupMail { group, address } => json(self.set_group_mail(&group, address.as_deref())?),
+            Request::TeamMailboxes => json(self.team_mailboxes()?),
+            Request::CreateTeamMailbox { group } => json(self.create_team_mailbox(&group)?),
+            Request::RemoveTeamMailbox { group } => json(self.remove_team_mailbox(&group)?),
+            Request::Service { service } => json(self.service(service)?),
+            Request::SetService { service, settings } => json(self.set_service(service, settings.as_ref())?),
             Request::Can { operation, database, id, fields } => json(self.can(operation, &database, id.as_deref(), fields)?.allowed),
         }
     }
@@ -473,6 +518,7 @@ impl App {
 
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "camelCase", deny_unknown_fields)]
+#[allow(clippy::enum_variant_names)]
 enum Request {
     Members,
     RemoveMember { name: String, device: Option<String>, wipe: bool },
@@ -501,5 +547,48 @@ enum Request {
     CreateRecoverySheet { password: String },
     RemoveRecoverySheets,
     RecoveryProtection,
+    Admins,
+    RequestToBeAdmin { label: String, password: String },
+    ReadAdminRequest { request: String },
+    AddAdmin { request: String, from: Option<i64> },
+    EndAdmin { id: String, at: Option<i64> },
+    ResumeAdmin { id: String },
+    Keys,
+    CreateKey { id: String, title: Option<String>, comment: Option<String>, members: Vec<String> },
+    ShareKey { id: String, members: Vec<String> },
+    UnshareKey { id: String, members: Vec<String> },
+    DeleteKey { id: String },
+    DatabaseKey { database: String },
+    SetDatabaseKey { database: String, id: Option<String> },
+    Purge { database: String, documents: Vec<String>, reason: Option<String> },
+    Purges,
+    CancelPurge { id: String },
+    AllowedDatabases,
+    SetAllowedDatabases { databases: Option<Vec<String>> },
+    TrustedServers,
+    TrustServer { url: String },
+    DistrustServer { id: String },
+    GuestAccess,
+    SetGuestAccess { access: Option<super::GuestAccess> },
+    CreateGuestLink { new: super::NewGuestLink },
+    GuestLinks,
+    GuestLinkUse { id: String },
+    RevokeGuestLink { id: String },
+    SetGuestLinkPin { id: String, pin: String },
+    Apps,
+    MyApps,
+    PublishApp { app: super::PublishedApp },
+    WithdrawApp { id: String },
+    SyncSetups,
+    MyDatabases,
+    PublishSyncSetup { setup: super::SyncSetup },
+    WithdrawSyncSetup { id: String },
+    GroupMails,
+    SetGroupMail { group: String, address: Option<String> },
+    TeamMailboxes,
+    CreateTeamMailbox { group: String },
+    RemoveTeamMailbox { group: String },
+    Service { service: super::Service },
+    SetService { service: super::Service, settings: Option<Value> },
     Can { operation: Operation, database: String, id: Option<String>, fields: Option<Map<String, Value>> },
 }

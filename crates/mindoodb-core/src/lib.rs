@@ -19,6 +19,7 @@ pub mod collate;
 pub mod conflicts;
 mod contents;
 pub mod copy;
+pub mod crash;
 pub mod crypto;
 pub mod db;
 mod dense;

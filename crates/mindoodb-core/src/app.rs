@@ -3,6 +3,8 @@
 //! an app calls it from a thread of its own.
 mod admin;
 mod admin_key;
+mod admins;
+mod clients;
 mod database;
 mod direct;
 mod directory;
@@ -10,22 +12,33 @@ mod documents;
 mod draft;
 mod edit;
 mod files;
+mod guests;
 mod host;
 mod local;
+mod named_keys;
 mod others;
 mod person;
 mod recovery;
 mod show;
 mod team;
+mod upkeep;
 mod walk;
 pub use admin::{Access, AccessRule, Group, Member, MemberDevice, Operation};
+pub use admins::{Admin, AdminRequest, AdminStatus};
+pub use clients::{Audience, GroupMail, PublishedApp, Service, SyncSetup, SyncedDatabase, TeamMailbox};
 pub use direct::Device;
 pub use files::FileReader;
 #[cfg(not(target_family = "wasm"))]
 pub use files::FileWriter;
+pub use guests::{
+    GuestAccess, GuestContent, GuestFile, GuestLink, GuestLinkInfo, GuestLinkKind, GuestLinkUse, NewGuestLink, NewLink,
+};
+pub use crate::guest::GuestRefused;
 pub use host::{Part, With};
 pub use local::{LocalDatabase, OnlyHere, Wiped};
+pub use named_keys::NamedKey;
 pub use team::JoinRequest;
+pub use upkeep::{Purge, TrustedServer};
 pub use walk::Walk;
 
 use crate::crypto::Identity;
@@ -43,7 +56,7 @@ use crate::store::{Location, Storage};
 use crate::sync::HttpClient;
 use crate::tenant::Kind;
 use crate::transfer::{AccessDenied, Known, Options, Outcome, Peer, Phase, Progress, RateLimited, Rejected};
-use crate::trust::DIRECTORY_DB;
+use crate::trust::{DIRECTORY_DB, HEAD};
 use crate::user::PrivateUserId;
 use crate::watch::Watch;
 use crate::{ids, names, Tenant};
@@ -53,7 +66,7 @@ use serde_json::{Map, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use admin_key::AdminState;
@@ -200,6 +213,8 @@ pub struct App {
     stop: AtomicBool,
     /// Another device brought something for the directories during a `sync`.
     unsettled: AtomicBool,
+    /// The directory whose orders to erase something were done.
+    erased: AtomicU64,
     direct: Mutex<Option<Arc<direct::Direct>>>,
     known: Mutex<direct::Known>,
 }
@@ -269,6 +284,7 @@ impl App {
             syncing: Mutex::default(),
             stop: AtomicBool::default(),
             unsettled: AtomicBool::default(),
+            erased: AtomicU64::new(u64::MAX),
             direct: Mutex::default(),
             known: Mutex::default(),
         })
@@ -377,6 +393,7 @@ impl App {
             syncing: Mutex::default(),
             stop: AtomicBool::default(),
             unsettled: AtomicBool::default(),
+            erased: AtomicU64::new(u64::MAX),
             direct: Mutex::default(),
             known: Mutex::default(),
         };
@@ -466,7 +483,10 @@ impl App {
     /// For what only an administrator may do. None on devices that joined, and where the key is locked, see
     /// `App::admin_key`.
     pub fn admin(&self) -> Option<Arc<Identity>> {
-        self.admin.lock().unwrap().open()
+        let who = self.admin.lock().unwrap().open()?;
+        // A key of one's own counts as long as the founder says so.
+        let counts = || self.tenant.directory().is_ok_and(|d| d.is_admin_at(&who.signing_public_pem, HEAD));
+        (self.is_founder(&who) || counts()).then_some(who)
     }
     /// The same with encrypted keys, as it is in the directory.
     pub fn admin_user(&self) -> Option<PrivateUserId> {
@@ -692,6 +712,7 @@ impl App {
             self.tenant.reconcile_keys()?;
             self.save_keys()?;
             self.take_admin_answer()?;
+            self.erase_purged()?;
         }
         Ok(())
     }
@@ -703,11 +724,13 @@ impl App {
     fn sync_db(&self, id: &str, run: &mut SyncRun, tell: &(dyn Fn(SyncProgress) + Sync), pause: &(dyn Fn() -> bool + Sync)) -> Result<()> {
         let db = self.db(id)?;
         let is_directory = id == DIRECTORY_DB || id == USER_DIRECTORY_DB;
+        // Whoever was made an administrator learns here that it is over. The server would not let the key in any more.
+        let as_member = id == DIRECTORY_DB && self.admin().is_some_and(|a| !self.is_founder(&a));
         let (docs, files): (Box<dyn Peer>, Box<dyn Peer>) = match &run.to {
             Other::Server(url, who) => {
                 let docs = match (who, &self.admin(), id) {
                     (Some(who), ..) => HttpClient::connect(url, self.tenant.id(), id, who),
-                    (_, Some(admin), DIRECTORY_DB) => HttpClient::connect_as_admin(url, self.tenant.id(), id, admin),
+                    (_, Some(admin), DIRECTORY_DB) if !as_member => HttpClient::connect_as_admin(url, self.tenant.id(), id, admin),
                     _ => HttpClient::connect(url, self.tenant.id(), id, &self.tenant.who),
                 };
                 (Box::new(docs.clone()), Box::new(docs.of(Kind::Attachments)))
@@ -766,7 +789,15 @@ impl App {
                 let parallel = if run.to.later().is_some() { 1 } else { Options::default().parallel };
                 let o =
                     Options { progress: Some(&progress), cancel: Some(&self.stop), known: Some(&known), parallel, ..Default::default() };
-                let peer = &**if is_file { &files } else { &docs };
+                let as_admin = match &run.to {
+                    Other::Server(url, None) if as_member && sending && !is_file => self.admin().map(|a| (url, a)),
+                    _ => None,
+                };
+                let as_admin = as_admin.map(|(url, a)| HttpClient::connect_as_admin(url, self.tenant.id(), id, &a));
+                let peer = match &as_admin {
+                    Some(admin) => admin as &dyn Peer,
+                    None => &**if is_file { &files } else { &docs },
+                };
                 let done = if sending { db.push_to(peer, &o) } else { db.pull(peer, &o, is_device) };
                 let done: Outcome = done.inspect_err(|_| run.known = known.lock().unwrap().take())?;
                 let count = if sending { &mut run.done.sent } else { &mut run.done.received };

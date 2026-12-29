@@ -802,6 +802,9 @@ impl Db<'_> {
         let store = self.other_side(from, "pull entries from")?;
         let checked = Checked::new(self, &*store);
         let to: &dyn Peer = if is_device { &checked } else { &*store };
+        if !is_device {
+            self.start_over_after_withheld(from, &store)?;
+        }
         let out = sync(from, &WithoutPurged { to, purged: self.all_purged()? }, &*store, o).inspect_err(|e| {
             if e.is::<AccessDenied>() {
                 // The refusal matters more than whether this worked. The next pull tries again.
@@ -810,6 +813,24 @@ impl Db<'_> {
         })?;
         self.after_pull(from.holds().map_or(Kind::Docs, |(_, kind)| kind))?;
         done(out, o)
+    }
+    /// A server keeps to itself what has a key that was taken from the person. When they get it back, the place of the last
+    /// pull says nothing about these entries.
+    fn start_over_after_withheld(&self, from: &dyn Peer, store: &Mutex<Store>) -> Result<()> {
+        if self.id == crate::trust::DIRECTORY_DB {
+            return Ok(());
+        }
+        let now = self.tenant.revoked_keys(&self.tenant.who.signing_public_pem)?;
+        let name = format!("withheld/{}", from.identity()?);
+        let before = store.lock().unwrap().meta(&name)?;
+        let before: HashSet<String> = before.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or_default();
+        if before == now {
+            return Ok(());
+        }
+        if !before.is_subset(&now) {
+            store.set_place(&place_key(from, store)?, None)?;
+        }
+        store.lock().unwrap().set_meta(&name, &serde_json::to_string(&now)?)
     }
     /// Sends everything new. What the other side refuses is in the outcome, see also
     /// `Tenant::record_refusals`.

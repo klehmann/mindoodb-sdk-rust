@@ -1,5 +1,5 @@
 use crate::draft::Info;
-use crate::{AdminKey, Administration, Database, Draft, Error, Help, Recovery, Result};
+use crate::{AdminKey, Administration, Database, Draft, Error, Guests, Help, Keys, Provisioning, Recovery, Result};
 use mindoodb_core::app::App;
 use mindoodb_core::live;
 use std::path::Path;
@@ -141,7 +141,7 @@ impl Tenant {
         Ok(self.0.sync(databases)?)
     }
     /// Tells after each batch how far it is.
-    pub fn sync_with(&self, databases: &[&str], progress: impl Fn(SyncProgress) + Sync) -> Result<SyncResult> {
+    pub fn sync_with_progress(&self, databases: &[&str], progress: impl Fn(SyncProgress) + Sync) -> Result<SyncResult> {
         Ok(self.0.sync_with(databases, &progress)?)
     }
     /// Ends the `sync` that is running on another thread, after the batches that are on their way. The next one goes on
@@ -186,8 +186,8 @@ impl Tenant {
     pub fn devices(&self) -> Result<Vec<Device>> {
         Ok(self.0.devices()?)
     }
-    /// As [`sync_with`](Self::sync_with), with one of these devices.
-    pub fn sync_with_device(&self, device: &Device, databases: &[&str], progress: impl Fn(SyncProgress) + Sync) -> Result<SyncResult> {
+    /// As [`sync_with_progress`](Self::sync_with_progress), with one of these devices.
+    pub fn sync_with(&self, device: &Device, databases: &[&str], progress: impl Fn(SyncProgress) + Sync) -> Result<SyncResult> {
         Ok(self.0.sync_device(&device.id, databases, &progress)?)
     }
 
@@ -203,27 +203,33 @@ impl Tenant {
     pub fn recovery(&self) -> Recovery {
         Recovery(self.0.clone())
     }
-    /// A link with which people can ask to join for so many days. `label` is a note for administrators.
-    pub fn invite(&self, label: Option<&str>, days: u32) -> Result<String> {
-        Ok(self.0.invite(label, days.max(1), None)?)
+    /// Keys for some people of the tenant.
+    pub fn keys(&self) -> Keys {
+        Keys(self.0.clone())
     }
-    /// Only for one person, such as `Ben Miller/Acme`. It needs no code: whoever has the link is taken for them.
-    pub fn invite_person(&self, person: &str, days: u32) -> Result<String> {
-        Ok(self.0.invite(None, days.max(1), Some(person))?)
+    /// Links for people who are not in the tenant.
+    pub fn guests(&self) -> Guests {
+        Guests(self.0.clone())
+    }
+    /// Apps, databases and services that administrators set up for others.
+    pub fn provisioning(&self) -> Provisioning {
+        Provisioning(self.0.clone())
+    }
+    /// A link with which people can ask to join for so many days. `label` is a note for administrators. With `person`,
+    /// such as `Ben Miller/Acme`, it is only for them and needs no code: whoever has the link is taken for them.
+    pub fn invite(&self, label: Option<&str>, days: u32, person: Option<&str>) -> Result<String> {
+        Ok(self.0.invite(label, days.max(1), person)?)
     }
     /// What [`request_to_join`](Self::request_to_join) returned on another device. Compare the code, then
-    /// [`accept`](Self::accept) or [`reject`](Self::reject).
+    /// [`decide_request`](Self::decide_request).
     pub fn read_request(&self, text: &str) -> Result<JoinRequest> {
         Ok(self.0.read_request(text)?)
     }
     pub fn join_requests(&self) -> Result<Vec<JoinRequest>> {
         Ok(self.0.join_requests()?)
     }
-    pub fn accept(&self, request: &JoinRequest) -> Result<()> {
-        Ok(self.0.decide_join_request(&request.id, true)?)
-    }
-    pub fn reject(&self, request: &JoinRequest) -> Result<()> {
-        Ok(self.0.decide_join_request(&request.id, false)?)
+    pub fn decide_request(&self, request: &JoinRequest, accept: bool) -> Result<()> {
+        Ok(self.0.decide_join_request(&request.id, accept)?)
     }
     /// Whether this device may add others of the same person. Administrators can take that right.
     pub fn can_add_devices(&self) -> Result<bool> {
@@ -256,10 +262,7 @@ impl Tenant {
     pub fn waiting_devices(&self) -> Result<Vec<OwnDevice>> {
         Ok(self.0.waiting_devices()?)
     }
-    pub fn approve_device(&self, device: &OwnDevice) -> Result<()> {
-        Ok(self.0.decide_device(&device.id, true)?)
-    }
-    pub fn reject_device(&self, device: &OwnDevice) -> Result<()> {
-        Ok(self.0.decide_device(&device.id, false)?)
+    pub fn decide_device(&self, device: &OwnDevice, approve: bool) -> Result<()> {
+        Ok(self.0.decide_device(&device.id, approve)?)
     }
 }

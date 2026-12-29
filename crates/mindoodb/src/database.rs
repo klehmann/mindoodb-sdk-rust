@@ -1,6 +1,6 @@
 use crate::live::{Live, Subscription};
 use crate::navigator::{MergedList, Navigate, ViewNavigator};
-use crate::{EditableText, Edits, Error, Object, Operation, Place, Query, Result, Timestamp, Value, ViewPage, ViewRows};
+use crate::{AccessOperation, EditableText, Edits, Error, Object, Place, Query, Result, Timestamp, Value, ViewPage, ViewRows};
 use mindoodb_core::app::{self, App};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -43,7 +43,8 @@ pub struct ChangedDocument<T> {
     #[serde(rename = "docId")]
     pub id: String,
     pub deleted: bool,
-    pub at: Timestamp,
+    #[serde(rename = "at")]
+    pub date: Timestamp,
     /// None if it was deleted, or if its key is not here.
     pub fields: Option<T>,
 }
@@ -70,7 +71,8 @@ pub struct Attachment {
 pub struct Change {
     pub id: String,
     pub kind: String,
-    pub at: Timestamp,
+    #[serde(rename = "at")]
+    pub date: Timestamp,
     /// Empty if the device is not known here.
     pub by: String,
     pub deleted: bool,
@@ -95,7 +97,8 @@ pub struct Reader {
 pub struct Conflict {
     /// Such as `rows[0].name`.
     pub field: String,
-    pub at: Timestamp,
+    #[serde(rename = "at")]
+    pub date: Timestamp,
     /// The one that the document shows comes first.
     pub values: Vec<Value>,
 }
@@ -103,9 +106,7 @@ pub struct Conflict {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnreadFile {
-    /// Of the document.
-    #[serde(rename = "docId")]
-    pub document: String,
+    pub doc_id: String,
     #[serde(rename = "attachmentId")]
     pub id: String,
     pub file_name: String,
@@ -246,7 +247,7 @@ impl Database {
     /// Whether the person at this device may do it, without doing it: for a button that is missing otherwise.
     /// `Create` with the fields, others with the id of the document, `Change` also with the fields that change. Without
     /// them it is about any document, and rules with conditions are left out.
-    pub fn can(&self, what: Operation, id: Option<&str>, fields: Option<&impl Serialize>) -> Result<bool> {
+    pub fn can(&self, what: AccessOperation, id: Option<&str>, fields: Option<&impl Serialize>) -> Result<bool> {
         let fields = match fields.map(serde_json::to_value).transpose()? {
             None => None,
             Some(Value::Object(o)) => Some(o),
@@ -261,6 +262,10 @@ impl Database {
     /// of the tenant, by their names. Returns its id.
     pub fn create_for(&self, readers: &[&str], fields: &impl Serialize) -> Result<String> {
         self.ask(json!({ "do": "create", "fields": serde_json::to_value(fields)?, "readers": readers }))
+    }
+    /// A document that only those can read who have this key, see [`Tenant::keys`](crate::Tenant::keys). Returns its id.
+    pub fn create_with_key(&self, key: &str, fields: &impl Serialize) -> Result<String> {
+        self.ask(json!({ "do": "create", "fields": serde_json::to_value(fields)?, "key": key }))
     }
     /// None if everybody can read it who can read the database.
     pub fn readers(&self, id: &str) -> Result<Option<Vec<Reader>>> {
@@ -298,13 +303,10 @@ impl Database {
 
     // ---- earlier, and at the same time
 
-    /// The database as it was, only for reading. Dates are what the devices said when they wrote.
-    pub fn as_of(&self, date: impl Into<Timestamp>) -> Database {
-        Self::new(self.core.clone(), format!("past:{}/{}", date.into().0, self.name))
-    }
-    /// The same, but only what a server had received by then counts.
-    pub fn as_confirmed_at(&self, date: impl Into<Timestamp>) -> Database {
-        Self::new(self.core.clone(), format!("past.trusted:{}/{}", date.into().0, self.name))
+    /// The database as it was, only for reading. Dates are what the devices said when they wrote. If it is `confirmed`,
+    /// only what a server had received by then counts.
+    pub fn as_of(&self, date: impl Into<Timestamp>, confirmed: bool) -> Database {
+        Self::new(self.core.clone(), format!("past{}:{}/{}", if confirmed { ".trusted" } else { "" }, date.into().0, self.name))
     }
     /// Fields that nobody has decided about yet. Setting such a field decides. Texts and counters merge and have none.
     pub fn conflicts(&self, id: &str) -> Result<Vec<Conflict>> {
@@ -425,14 +427,17 @@ impl Database {
         Ok(serde_json::from_str(&self.core.files(&self.name, id)?)?)
     }
     /// Of any size, from the disk, under the name it has there. Returns the id of the file.
-    pub fn add_file(&self, id: &str, path: impl AsRef<Path>, mime_type: &str) -> Result<String> {
+    pub fn add_file_from(&self, id: &str, path: impl AsRef<Path>, mime_type: &str) -> Result<String> {
         let path = path.as_ref();
         let name = path.file_name().ok_or_else(|| Error::new("this path names no file"))?.to_string_lossy();
-        self.add_file_from(id, &name, mime_type, std::fs::File::open(path)?)
+        self.add_file_stream(id, &name, mime_type, std::fs::File::open(path)?)
     }
-    /// From anything that can be read, such as `&bytes[..]` or an answer from the network. If it breaks off, nothing of
-    /// it stays.
-    pub fn add_file_from(&self, id: &str, name: &str, mime_type: &str, content: impl Read) -> Result<String> {
+    /// From memory.
+    pub fn add_file(&self, id: &str, name: &str, mime_type: &str, bytes: &[u8]) -> Result<String> {
+        self.add_file_stream(id, name, mime_type, bytes)
+    }
+    /// From anything that can be read, such as an answer from the network. If it breaks off, nothing of it stays.
+    pub fn add_file_stream(&self, id: &str, name: &str, mime_type: &str, content: impl Read) -> Result<String> {
         Ok(self.core.attach(&self.name, id, name, mime_type, content)?)
     }
     /// More at the end of a file. There is no other way to change one: add the new version and remove the old.

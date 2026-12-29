@@ -67,6 +67,8 @@ pub struct AdminKey {
     pub until: Option<i64>,
     /// The labels of the devices with a part.
     pub devices: Vec<String>,
+    /// It is the key of whoever founded the tenant, which can make others administrators, and not one of this device alone.
+    pub is_founder: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,20 +97,22 @@ impl App {
         }
     }
     pub(super) fn has_whole_admin_key(&self) -> bool {
-        matches!(*self.admin.lock().unwrap(), AdminState::Whole(_))
+        matches!(&*self.admin.lock().unwrap(), AdminState::Whole(who) if self.is_founder(who))
     }
     pub fn admin_key(&self) -> Result<AdminKey> {
         self.take_admin_answer()?;
         let shared = self.shared_admin()?;
+        let own = self.admin();
         let (access, until) = match &*self.admin.lock().unwrap() {
-            AdminState::Whole(_) => (AdminAccess::Whole, None),
+            AdminState::Whole(_) if own.is_some() => (AdminAccess::Whole, None),
             AdminState::Open { until, .. } if clock::now() < *until => (AdminAccess::Open, Some(*until)),
             _ if shared.is_none() => (AdminAccess::None, None),
             AdminState::Asked(_) => (AdminAccess::Asked, None),
             AdminState::Refused => (AdminAccess::Refused, None),
             _ => (AdminAccess::Locked, None),
         };
-        Ok(AdminKey { access, until, devices: shared.map(|s| self.part_labels(&s)).transpose()?.unwrap_or_default() })
+        let is_founder = shared.is_some() || own.is_some_and(|who| self.is_founder(&who));
+        Ok(AdminKey { access, until, is_founder, devices: shared.map(|s| self.part_labels(&s)).transpose()?.unwrap_or_default() })
     }
     fn part_labels(&self, shared: &Shared) -> Result<Vec<String>> {
         let mut out: Vec<String> = self.tenant.admin_part_holders(shared)?.into_iter().map(|h| h.label).collect();
@@ -120,7 +124,7 @@ impl App {
     /// parts and sheets worthless, which is right after a device was lost: remove that one first.
     pub fn share_admin_key(&self) -> Result<AdminKeySheet> {
         ensure!(!self.is_guest, "the app keeps the keys of this tenant");
-        let who = self.need_admin()?;
+        let who = self.need_founder()?;
         ensure!(self.server().is_some(), "no server is set");
         self.sync(&[])?;
         let rescue: Vec<String> = self.tenant.rescue_signing_keys()?.into_iter().map(|(_, k)| norm(&k)).collect();

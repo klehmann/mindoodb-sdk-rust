@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// let draft = team.create_draft(Some("New prices"))?;
 /// draft.database("products").update(id, &json!({ "price": 12 }))?;
 /// for db in draft.changes(None)? { println!("{} {}", db.name, db.changed); }
-/// draft.commit()?;      // or discard()
+/// draft.commit(None, None)?;      // or discard
 /// # Ok(()) }
 /// ```
 #[derive(Clone)]
@@ -52,38 +52,29 @@ impl Draft {
     pub fn difference(&self, database: &str, document: &str) -> Result<DraftDifference> {
         Ok(serde_json::from_str(&self.core.draft_diff(&self.info.id, database, document)?)?)
     }
-    fn move_in(&self, database: Option<&str>, documents: Option<&[&str]>) -> Result<bool> {
+    /// Moves the changes into the live databases: all of them, those of a database, or those of some of its documents. The
+    /// next sync sends them. Returns whether nothing is left, and with that the draft has ended.
+    pub fn commit(&self, database: Option<&str>, documents: Option<&[&str]>) -> Result<bool> {
         Ok(serde_json::from_str::<Committed>(&self.core.commit_draft(&self.info.id, database, documents)?)?.finished)
     }
-    /// Moves all changes into the live databases, and ends the draft. The next sync sends them.
-    pub fn commit(&self) -> Result<()> {
-        self.move_in(None, None).map(|_| ())
+    /// Drops the changes, also only some. Without a database the draft ends.
+    pub fn discard(&self, database: Option<&str>, documents: Option<&[&str]>) -> Result<()> {
+        Ok(self.core.discard_draft(&self.info.id, database, documents)?)
     }
-    /// Only those of a database. Returns whether nothing is left, and with that the draft has ended.
-    pub fn commit_database(&self, database: &str) -> Result<bool> {
-        self.move_in(Some(database), None)
-    }
-    /// Only those of some documents.
-    pub fn commit_documents(&self, database: &str, documents: &[&str]) -> Result<bool> {
-        self.move_in(Some(database), Some(documents))
-    }
-    /// Drops all changes, and ends the draft.
-    pub fn discard(&self) -> Result<()> {
-        Ok(self.core.discard_draft(&self.info.id, None, None::<&[&str]>)?)
-    }
-    pub fn discard_database(&self, database: &str) -> Result<()> {
-        Ok(self.core.discard_draft(&self.info.id, Some(database), None::<&[&str]>)?)
-    }
-    pub fn discard_documents(&self, database: &str, documents: &[&str]) -> Result<()> {
-        Ok(self.core.discard_draft(&self.info.id, Some(database), Some(documents))?)
-    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DraftKind {
+    Created,
+    Changed,
+    Deleted,
+    Unchanged,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct DraftDocument {
     #[serde(rename = "docId")]
     pub id: String,
-    /// `created`, `changed` or `deleted`.
-    pub kind: String,
+    pub kind: DraftKind,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct DraftChanges {
@@ -103,7 +94,6 @@ pub struct DraftField {
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct DraftDifference {
-    /// `created`, `changed`, `deleted` or `unchanged`.
-    pub kind: String,
+    pub kind: DraftKind,
     pub fields: Vec<DraftField>,
 }

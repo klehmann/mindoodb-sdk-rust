@@ -5,6 +5,10 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# See mindoodb-ffi.
+crash = []
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

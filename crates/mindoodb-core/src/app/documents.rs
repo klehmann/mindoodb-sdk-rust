@@ -18,7 +18,9 @@ enum Ask {
     /// Only for `readers` and the person at this device.
     Create {
         fields: Map<String, Value>,
-        readers: Vec<String>,
+        readers: Option<Vec<String>>,
+        /// Or for all who have this one, see `App::keys`.
+        key: Option<String>,
     },
     /// Null if everybody with the key of the database can read it.
     Readers {
@@ -75,8 +77,10 @@ impl App {
         let name = db;
         let db = self.db(db)?;
         let out = match ask {
-            Ask::Create { fields, readers } => {
-                json!(db.create_doc(NewDoc { values: fields, readers: Some(people(&readers)?), strict: true, ..Default::default() })?.id)
+            Ask::Create { fields, readers, key } => {
+                ensure!(readers.is_none() || key.is_none(), "a document has readers or a key, not both");
+                let readers = readers.as_deref().map(people).transpose()?;
+                json!(db.create_doc(NewDoc { values: fields, readers, key_id: key.as_deref(), strict: true, ..Default::default() })?.id)
             }
             Ask::Readers { id } => {
                 let doc = db.get(&id)?;

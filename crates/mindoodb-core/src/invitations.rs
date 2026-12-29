@@ -497,7 +497,7 @@ fn rows(kind: LinkKind, new: &[NewRow], before: &[Row]) -> Vec<Row> {
     };
     new.iter().map(row).collect()
 }
-fn signing_key_of(server_url: &str) -> Result<String> {
+pub(crate) fn signing_key_of(server_url: &str) -> Result<String> {
     let url = format!("{}/.well-known/mindoodb-server-info", without_slash(server_url));
     let Answer { status, body, .. } = Transport::default().get(&url, None)?;
     ensure!((200..300).contains(&status), "Server info not available (HTTP {status})");

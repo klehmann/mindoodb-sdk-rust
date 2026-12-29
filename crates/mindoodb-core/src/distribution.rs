@@ -41,7 +41,7 @@ pub struct KeyVersion {
 }
 
 /// A distribution as it is stored. Texts and names are missing without the tenant's key.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Distribution {
     pub key_id: String,
     pub title: Option<String>,

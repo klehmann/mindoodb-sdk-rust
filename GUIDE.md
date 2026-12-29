@@ -77,11 +77,11 @@ makes an identity file for its administrator, with a password. `publish` takes t
 the apps that you give to others: whoever has them can put tenants on your server.
 
 **1. Anna, who founded the tenant, puts it on the server and makes a link.** She sends it as she likes, or shows it as a QR code. This one
-is for everybody. With `invite_person`, for somebody such as `Ben Miller/Acme`, a link is only for that person.
+is for everybody. With `person`, such as `Ben Miller/Acme`, a link is only for that person.
 
 ```rust
 team.publish("https://db.example.com", Some((&identity_file, &identity_password)))?;
-let link = team.invite(None, 7)?;                                       // good for 7 days
+let link = team.invite(None, 7, None)?;                                       // good for 7 days
 ```
 
 `invite` returns the part of the link that belongs behind the `#`. Put the address of your app or website in front of it, for example
@@ -100,7 +100,7 @@ somebody who found the link. A request that came through a link for one person h
 ```rust
 for request in team.join_requests()? {
     println!("{} {} {}", request.name, request.device, request.code);
-    team.accept(&request)?;
+    team.decide_request(&request, true)?;
 }
 ```
 
@@ -242,7 +242,7 @@ let text = Tenant::request_to_join(&directory, "Ben Miller/Acme", &password, "Be
 // Anna, who founded the tenant:
 let request = team.read_request(&text)?;
 if user_confirmed(&request.device, &request.code) {
-    team.accept(&request)?;
+    team.decide_request(&request, true)?;
 }
 
 // Ben, once she did:
@@ -262,7 +262,7 @@ if !tablet.is_approved()? {
 phone.sync(&[])?;
 for device in phone.waiting_devices()? {
     if user_confirmed(&device.label, &device.code) {
-        phone.approve_device(&device)?;
+        phone.decide_device(&device, true)?;
     }
 }
 phone.sync(&[])?;                                                       // and then on the tablet
@@ -279,16 +279,16 @@ from then on rules count. In this example everybody can read and write notes, bu
 ```rust
 let administration = team.administration();
 administration.add_to_group("Editors", &["Ben Miller/Acme"])?;
-administration.set_access(&Access { change: false, delete: false, ..Access::ALL })?;
+administration.set_access(&Access { change: false, delete: false, ..Access::ALL }, None)?;
 administration.set_rule(&AccessRule {
     groups: vec!["Editors".into()],
     author: true,
-    ..AccessRule::allow(Operation::Change, "notes")
+    ..AccessRule::allow(AccessOperation::Change, "notes")
 })?;
 team.sync(&[])?;
 
 // On every device: is the button there?
-if team.database("notes").can(Operation::Change, Some(&note.id), None::<&Object>)? {
+if team.database("notes").can(AccessOperation::Change, Some(&note.id), None::<&Object>)? {
     show_edit_button();
 }
 ```
@@ -296,7 +296,7 @@ if team.database("notes").can(Operation::Change, Some(&note.id), None::<&Object>
 - A rule can name people, groups, everybody, administrators and the author of a document. `*/Acme` means all whose name ends like that. Groups
   can have other groups as members.
 - If a rule that allows and one that forbids both fit, the one that forbids wins.
-- `set_access_of` a database replaces what counts for all others. `clear_access_of` takes that back, and `clear_access` ends all limits.
+- `set_access` for one database replaces what counts for all others. `clear_access` takes that back, and without a database it ends all limits.
 - With `read_others: false` people only see the documents that they created. The server does not give out the others then.
 - With `conditions` a rule is only about some documents, such as `{ "key": "status", "op": "equals", "value": "open" }`. The server cannot read
   documents, so it lets such a change pass, and the devices of the others ignore it if the rule does not allow it.
@@ -312,6 +312,59 @@ From then on the device gets nothing any more, and nothing new from it counts. W
 tenant when it connects next, and its `sync` fails with a message that says so. A device that never connects again keeps what it has.
 `members()` shows both for each device, also for those that people took back themselves, and `cancel_wipe` changes your mind.
 
+### Several administrators
+
+Whoever founded the tenant can make other people administrators, each at one device with a key of its own. They can do all that the founder
+can, but not make others administrators or decide which servers are trusted. Ben asks, and Anna gives it to him:
+
+```rust
+let request = ben.administration().request_to_be_admin("Ben's laptop", &password)?;
+
+let asked = anna.administration().read_admin_request(&request)?;         // asked.code: the same as on Ben's screen?
+anna.administration().add_admin(&request, None)?;
+anna.sync(&[])?;                                                        // and then Ben
+
+if let Some(admin) = anna.administration().admins()?.first() {
+    anna.administration().end_admin(admin, Some(last_day))?;             // None: at once
+}
+```
+
+What somebody did as administrator stays when their time is over. `resume_admin` gives it back. This is not
+[the same key at several devices](#an-administrator-with-more-than-one-device), which is for the founder alone.
+
+### What administrators can do besides
+
+|  |  |
+| --- | --- |
+| erase documents everywhere | `purge("notes", &ids, None)` |
+| allow only some databases | `set_allowed_databases(Some(&["notes"]))` |
+| trust another server | `trust_server(url)` |
+
+- **`purge` is for good.** `delete` leaves the history, so that `undelete` works. `purge` erases documents with their history and files, here
+  at once, and on the server and all other devices with their next sync. Nothing brings them back. `purges` has what was erased.
+- **Allowed databases.** Without a list, everybody can start a database by writing to it. With one, everybody, also administrators, can only
+  open and sync those.
+- **Trusted servers** are those whose word counts for when something was written, see
+  [`confirmed`](#as-it-was-and-at-the-same-time). `publish` adds the server of the tenant.
+
+### Apps, databases and services for people
+
+`provisioning` has what administrators decide for the programs of the others. MindooDB Haven follows it, and your program can, too. Here all
+in the group Sales get a database without looking for it:
+
+```rust
+let sales = Audience { groups: vec!["Sales".into()], ..Audience::default() };
+let setup = SyncSetup { databases: vec!["customers".into()], audience: sales, ..SyncSetup::new("sales") };
+team.provisioning().publish_sync_setup(&setup)?;
+
+// At the start, on every device:
+let mine = team.provisioning().my_databases()?;
+team.sync(&mine.iter().map(|d| d.database.as_str()).collect::<Vec<_>>())?;
+```
+
+`publish_app` and `my_apps` do the same for apps, `set_service` and `service` for language models, calls and event pages. No server enforces
+any of this: use [rights](#groups-rights-and-people-who-leave) for what people must not see or do.
+
 ### Sync, and how far it is
 
 Call `sync` when the app starts, when it comes to the front, and when the server says that there is something new. The first sync of
@@ -319,7 +372,7 @@ a new device can take a while, so show it. Documents come before files, and what
 sees it.
 
 ```rust
-let result = team.sync_with(&["shopping"], |progress| show_progress(progress.fraction))?;
+let result = team.sync_with_progress(&["shopping"], |progress| show_progress(progress.fraction))?;
 
 // As long as `news` exists. The closure runs on a thread of its own, where it may wait.
 let own = team.clone();
@@ -342,7 +395,7 @@ do not need it any more.
 ```rust
 team.start_direct("Anna's laptop", Reach::Everywhere)?;
 for device in team.devices()?.iter().filter(|d| d.is_nearby) {
-    team.sync_with_device(device, &["shopping"], |_| ())?;
+    team.sync_with(device, &["shopping"], |_| ())?;
 }
 ```
 
@@ -363,7 +416,8 @@ And in the sections below: [find words](#words), [find what means the same](#nea
 [categories with totals](#categories-and-totals), also
 [across tenants](#across-tenants), [join documents](#documents-that-belong-together),
 [the history of a document](#history), [try out changes](#drafts),
-[documents only for some people](#only-for-some-people), [copies](#copies-and-documents-in-a-file),
+[documents only for some people](#only-for-some-people), [links for guests](#links-for-guests),
+[copies](#copies-and-documents-in-a-file),
 [earlier states and conflicts](#as-it-was-and-at-the-same-time), [attach files](#files-that-travel-with-your-documents),
 [where the data is, and in which format](#your-data-on-the-device), [another password](#the-password).
 
@@ -435,7 +489,7 @@ in the index of the device.
 ```rust
 db.enable_search_with(&["title"], &[], true)?;
 db.read_files(|file| match file.mime_type.as_str() {
-    "application/pdf" => words_of_pdf(&db.read_file(&file.document, &file.id)?).map(Some),
+    "application/pdf" => words_of_pdf(&db.read_file(&file.doc_id, &file.id)?).map(Some),
     _ => Ok(None),
 })?;
 let hits = db.search("invoice", 50)?;
@@ -770,7 +824,7 @@ sections use the same changes: a document as it was after one of them, and a who
 // 50 at a time, the oldest first
 let history = db.history(&id, 0, 50)?;
 for change in &history.changes {
-    println!("{} {} {}", change.at, change.by, change.kind);
+    println!("{} {} {}", change.date, change.by, change.kind);
 }
 if let Some(more) = history.next {
     let next = db.history(&id, more, 50)?;
@@ -830,7 +884,7 @@ draft.database("products").update(&id, &json!({ "price": 12 }))?;
 for database in draft.changes(None)? {
     println!("{}: {} changed", database.name, database.changed);
 }
-draft.commit()?;
+draft.commit(None, None)?;
 ```
 
 `drafts()` has those that are still open, also after the app was closed.
@@ -848,6 +902,43 @@ let people = notes.readers(&id)?;                                       // None 
 
 Whoever creates it is always one of them, so `readers: []` is for this person alone. `remove_readers` keeps what comes from now on from
 somebody; what they have, they keep. If all readers lose their keys for good, nobody can open the document again.
+
+#### A key for a group of documents
+
+With readers, each document has its own list. If the same people read many documents, give them a key, which has one list for all of them.
+Only administrators can make one, but it stays closed even to them if they are not among the people:
+
+```rust
+team.keys().create("board", Some("The board"), None, &["Ben Miller/Acme"])?;
+notes.create_with_key("board", &json!({ "title": "New office" }))?;
+team.keys().set_for_database("minutes", Some("board"))?;                // for all new documents there
+```
+
+The person at this device always has it, too. `share` gives it to somebody else, who can then also read what was written before. `unshare`
+takes it back: their devices delete it, and what the others write from then on has a new one. `set_for_database` needs limits, see
+[`set_access`](#groups-rights-and-people-who-leave).
+
+### Links for guests
+
+Somebody who is not in the tenant can read one document, or hand some in, with a link and a PIN. An administrator allows it once:
+
+```rust
+team.guests().set_access(Some(&GuestAccess { max_days: 90, max_bytes: 25_000_000 }))?;
+let options = GuestLinkOptions { name: "Anna Smith", pin: &pin, days: 14, limit: 5 };
+let made = team.guests().create_read_link("reports", &id, &options)?;
+
+// The guest, without a tenant:
+let content = Guests::open(&made.link, &pin)?;
+println!("{} {}", content.fields["title"], content.files.len());
+```
+
+- **The link has the key**, so the server cannot read what it hands out. Put it after the `#` of an address of yours: browsers do not send
+  that part. Send the PIN another way.
+- **A read link shows a copy** of the document and its files as they are now. Later changes do not get into it.
+- **`create_upload_link`** is for the other direction. What guests hand in with `Guests.send` gets into a database whose name starts with
+  `gfolders_`, readable only for you and the readers you name.
+- **`usage`** asks the server how often a link was used, `revoke` ends it at once. After too many wrong PINs a link is locked until
+  `set_pin`. The guest gets `GuestRefused` then, with the attempts that are left.
 
 ### Copies, and documents in a file
 
@@ -868,7 +959,7 @@ again. They are not encrypted.
 `as_of` is the database at an earlier time, for all calls that read:
 
 ```rust
-let yesterday = db.as_of(SystemTime::now() - Duration::from_secs(24 * 3600));
+let yesterday = db.as_of(SystemTime::now() - Duration::from_secs(24 * 3600), false);
 let then = yesterday.query::<Item>(field("open").eq(true))?;
 ```
 
@@ -880,7 +971,7 @@ if let Some(old) = yesterday.document::<Object>(&id)? {
 }
 ```
 
-It goes by the clocks of the devices. If somebody could gain from a wrong clock, use `as_confirmed_at`: then only what a server had received by
+It goes by the clocks of the devices. If somebody could gain from a wrong clock, say `confirmed`: then only what a server had received by
 that time counts.
 
 Texts and counters merge when two people change them at the same time. Of other values the document shows one, the same on all devices, and
@@ -950,8 +1041,9 @@ pieces, and only a few MB of it are in memory.
 
 |  |  |
 | --- | --- |
-| Add a file from disk | `add_file(doc, path, mime_type)` |
-| Add what comes piece by piece | `add_file_from(doc, name, mime_type, reader)`, `write_file(…)` |
+| Add a file from disk | `add_file_from(doc, path, mime_type)` |
+| Add what is in memory | `add_file(doc, name, mime_type, bytes)` |
+| Add what comes piece by piece | `add_file_stream(doc, name, mime_type, reader)`, `write_file(…)` |
 | Add more at the end | `append_to_file(doc, id, reader)` |
 | Read all of it | `read_file(doc, id)` |
 | Read here and there | `open_file(doc, id)?.read_at(start, count)` |
@@ -962,7 +1054,7 @@ Bytes in the middle of a file cannot be replaced. Add the new version and remove
 ### A photo
 
 ```rust
-let id = trips.add_file(&trip, "tram.jpg", "image/jpeg")?;
+let id = trips.add_file_from(&trip, "tram.jpg", "image/jpeg")?;
 let bytes = trips.read_file(&trip, &id)?;
 trips.save_file(&trip, &id, "copy.jpg")?;                               // to the disk, not encrypted there
 ```
@@ -973,7 +1065,7 @@ It never lies unencrypted on the disk. If the connection breaks, nothing of the 
 
 ```rust
 // `answer`: anything that can be read, here from a library for HTTP such as `ureq` or `reqwest::blocking`
-trips.add_file_from(&trip, "map.pdf", "application/pdf", answer)?;
+trips.add_file_stream(&trip, "map.pdf", "application/pdf", answer)?;
 
 // In an async program, piece by piece:
 let file = trips.write_file(&trip, "map.pdf", "application/pdf")?;
@@ -999,7 +1091,7 @@ let part = film.read_at(range.start, range.end - range.start)?;         // for a
 ### A recording that grows
 
 ```rust
-let id = trips.add_file_from(&trip, "track.gpx", "application/gpx+xml", std::io::empty())?;
+let id = trips.add_file_stream(&trip, "track.gpx", "application/gpx+xml", std::io::empty())?;
 trips.append_to_file(&trip, &id, points.as_bytes())?;
 ```
 
@@ -1052,7 +1144,8 @@ Leave the files to MindooDB. Another program that writes to them would break the
 a version.
 
 `Tenant::choose_storage`, called before `create` or `ask_to_join`, can also keep the store without SQLCipher, as `Storage::Plain` or
-`Storage::Files`, so that MindooDB for Node.js can open it too. Documents and files are encrypted then as well, but their ids, times and
+`Storage::Files`, so that programs with the npm package
+`mindoodb` can open it too. Documents and files are encrypted then as well, but their ids, times and
 authors can be read.
 
 ### The password
