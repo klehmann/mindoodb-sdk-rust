@@ -365,7 +365,12 @@ impl Tenant {
     fn is_by_owner(&self, db: &crate::db::Db, doc_id: &str, o: &Owner) -> Result<bool> {
         let made = db.valid_metas(doc_id)?.into_iter().find(|m| m.entry_type == "doc_create");
         let d = self.directory()?;
-        let is_his = made.is_some_and(|m| d.user_hash_at(&m.created_by_public_key, HEAD) == Some(&o.username_hash));
+        // The person may have lost the device since. The sheet or the contacts still work until they are taken back.
+        let is_his = |m: crate::entry::EntryMeta| {
+            let was = |at| d.user_hash_at(&m.created_by_public_key, at) == Some(&o.username_hash);
+            was(HEAD) || was(m.trusted_time(HEAD))
+        };
+        let is_his = made.is_some_and(is_his);
         Ok(is_his && self.name_hashes(&o.username).contains(&o.username_hash))
     }
     fn write_setup<T: Serialize>(&self, (prefix, kind): (&'static str, &str), content: &T) -> Result<String> {

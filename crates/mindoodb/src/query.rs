@@ -5,7 +5,7 @@ use std::ops::{BitAnd, BitOr, Not};
 
 /// Which documents: `field("likes").gt(10) & field("state").eq("open")`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Filter(Value);
+pub struct Filter(pub(crate) Value);
 /// A field of the document, also inside of others: `address.city`; see [`Database::enable_queries`](crate::Database::enable_queries).
 pub fn field(path: &str) -> Filter {
     Filter(json!({ "kind": "field", "path": path }))
@@ -188,6 +188,10 @@ impl Query {
     }
     pub fn geo(self, geo: Geo) -> Self {
         self.with("geo", geo.0)
+    }
+    /// Only documents whose ids start so, see [`Creating::id_prefix`](crate::Creating::id_prefix).
+    pub fn id_prefix(self, prefix: &str) -> Self {
+        self.with("idPrefix", prefix)
     }
     pub fn limit(self, limit: usize) -> Self {
         self.with("limit", limit)

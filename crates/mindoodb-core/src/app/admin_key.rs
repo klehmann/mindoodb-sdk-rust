@@ -33,6 +33,12 @@ impl AdminState {
         let who = account.admin.as_ref().map(|a| a.unlock(password)).transpose()?;
         Ok(Mutex::new(who.map_or(Self::Closed, |w| Self::Whole(Arc::new(w)))))
     }
+    /// So that the key does not stay in memory.
+    pub fn close_if_over(&mut self) {
+        if matches!(self, Self::Open { until, .. } if clock::now() >= *until) {
+            *self = Self::Closed;
+        }
+    }
     pub fn open(&self) -> Option<Arc<Identity>> {
         match self {
             Self::Whole(who) => Some(who.clone()),
@@ -120,9 +126,13 @@ impl App {
         Ok(out)
     }
     /// Splits the key among all devices of the person that have been let in, and makes a sheet with which one of
-    /// them, or a new one, can open it too. From then on no device has it alone. Doing it again makes all earlier
-    /// parts and sheets worthless, which is right after a device was lost: remove that one first.
-    pub fn share_admin_key(&self) -> Result<AdminKeySheet> {
+    /// them, or a new one, can open it too. From then on no device has it alone. Doing it again gives new
+    /// parts and a new sheet, which is right after a device was lost: remove that one first. The key stays the same.
+    ///
+    /// `devices`: the `id`s from `members` of those that shall have a part. None: all. It fails if some were added
+    /// by a device that has been removed since, since a thief may have added them: the person has to say which.
+    pub fn share_admin_key(&self, devices: Option<&[String]>) -> Result<AdminKeySheet> {
+        let chosen = devices;
         ensure!(!self.is_guest, "the app keeps the keys of this tenant");
         let who = self.need_founder()?;
         ensure!(self.server().is_some(), "no server is set");
@@ -132,6 +142,16 @@ impl App {
         devices.retain(|d| !rescue.contains(&norm(&d.signing_public_key)));
         let me = self.tenant.my_fingerprint();
         ensure!(devices.iter().any(|d| fingerprint(&d.encryption_public_key) == me), "this device has not been approved yet");
+        match chosen {
+            Some(ids) => {
+                let is_there = |id: &String| devices.iter().any(|d| super::admin::device_id(&d.signing_public_key) == *id);
+                ensure!(ids.iter().all(is_there), "one of the devices is none of yours, or has no key yet");
+                devices.retain(|d| {
+                    fingerprint(&d.encryption_public_key) == me || ids.contains(&super::admin::device_id(&d.signing_public_key))
+                });
+            }
+            None => self.need_no_choice(&devices)?,
+        }
         ensure!(devices.len() > 1, "a second device is needed: add it with `add_own_device` first");
         let secret = admin_parts::new_secret();
         let admin = PrivateUserId::of(&who, &secret)?;
@@ -142,6 +162,36 @@ impl App {
         self.forget_whole_admin_key()?;
         self.open_admin(who, secret);
         Ok(sheet)
+    }
+    /// Whether no device that was removed has added one of these, or one that added one of them.
+    fn need_no_choice(&self, devices: &[Device]) -> Result<()> {
+        let added_by = self.added_by()?;
+        let me = self.members()?.into_iter().find(|m| m.is_me).context("this person is not in the tenant")?;
+        let this = super::admin::device_id(&self.tenant.who.signing_public_pem);
+        let is_removed = |id: &String| me.devices.iter().find(|d| d.id == *id).is_none_or(|d| d.is_removed);
+        let doubtful = |d: &&Device| {
+            let mut at = super::admin::device_id(&d.signing_public_key);
+            // Each step leads to another device, unless somebody made a circle.
+            for _ in 0..=added_by.len() {
+                // The person has this one in hand. A sheet may have added it that is gone by now.
+                if at == this {
+                    return false;
+                }
+                let Some(by) = added_by.get(&at).filter(|by| **by != at) else { return false };
+                if is_removed(by) {
+                    return true;
+                }
+                at.clone_from(by);
+            }
+            true
+        };
+        let names: Vec<&str> = devices.iter().filter(doubtful).map(|d| d.label.as_deref().unwrap_or("a device without a name")).collect();
+        ensure!(
+            names.is_empty(),
+            "added by a device that has been removed: {}. Say which devices shall have a part, and remove those you do not know",
+            names.join(", ")
+        );
+        Ok(())
     }
     fn forget_whole_admin_key(&self) -> Result<()> {
         let mut account = self.account.lock().unwrap();

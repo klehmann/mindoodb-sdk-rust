@@ -1,19 +1,24 @@
 //! Drafts for apps, and databases as they were. Such a database has a name like any other one, so that
 //! everything that takes a name works in there, too: `draft:ID/NAME` or, read-only, `past:TIME/NAME`
 //! with the time in milliseconds. `past.trusted:` goes by the clock of the servers, and what
-//! `past.kept:` builds stays for the next start until `App::forget_past`.
+//! `past.kept:` builds stays for the next start until `App::forget_past`. What is written to
+//! `agent:JSON/NAME` says that an agent did it, with an `Attribution` as JSON. NAME can be one of a
+//! draft, and the other way round.
 use super::App;
+use crate::attribution::Attribution;
 use crate::db::Db;
 use crate::draft::{Difference, Part, TenantDraft};
 use crate::tenant::{Kind, SharedStore, Tenant};
 use crate::time::TimeBasis;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 
 const DRAFT: &str = "draft:";
 const PAST: &str = "past:";
 const PAST_TRUSTED: &str = "past.trusted:";
 const PAST_KEPT: &str = "past.kept:";
+const AGENT: &str = "agent:";
 
 /// The draft and the name in it. None for a live database.
 fn split(db: &str) -> Option<(&str, &str)> {
@@ -26,7 +31,36 @@ fn split_past(db: &str) -> Option<(&'static str, &str, &str)> {
         Some((p, at, name))
     })
 }
+/// The name without the mark of an agent, and the mark. Of several the first counts, which is the last
+/// one that was put on.
+fn marked(db: &str) -> Result<(Cow<'_, str>, Option<Attribution>)> {
+    let name = split(db).map(|(_, name)| name).or(split_past(db).map(|(.., name)| name)).unwrap_or(db);
+    let Some(rest) = name.strip_prefix(AGENT) else { return Ok((db.into(), None)) };
+    let mut json = serde_json::Deserializer::from_str(rest).into_iter::<Attribution>();
+    let mark = json.next().context("this names no agent")?.context("this is no agent")?;
+    let name = rest[json.byte_offset()..].strip_prefix('/').context("the name of the database is missing")?;
+    let plain = format!("{}{name}", &db[..db.len() - rest.len() - AGENT.len()]);
+    Ok((marked(&plain)?.0.into_owned().into(), Some(mark)))
+}
+/// The name without the mark of an agent, for reading and for what is kept by name.
+pub(super) fn unmarked(db: &str) -> Cow<'_, str> {
+    marked(db).map_or(db.into(), |(name, _)| name)
+}
+/// The name that rules go by: the one of the database itself.
+pub(super) fn base(db: &str) -> String {
+    let db = unmarked(db);
+    split(&db).map(|(_, name)| name).or(split_past(&db).map(|(.., name)| name)).unwrap_or(&db).into()
+}
+/// Whether it only shows what was there at some time.
+pub(super) fn is_past(db: &str) -> bool {
+    split_past(&unmarked(db)).is_some()
+}
 pub(super) fn database<'t>(tenant: &'t Tenant, db: &str) -> Result<Db<'t>> {
+    let (db, agent) = marked(db)?;
+    let found = plain(tenant, &db)?;
+    agent.map_or(Ok(found.clone()), |a| found.attributed(&a))
+}
+fn plain<'t>(tenant: &'t Tenant, db: &str) -> Result<Db<'t>> {
     if let Some((kind, at, name)) = split_past(db) {
         let at = at.parse().context("this is no time")?;
         return match kind {
@@ -42,6 +76,7 @@ pub(super) fn database<'t>(tenant: &'t Tenant, db: &str) -> Result<Db<'t>> {
 }
 /// Where the entries are: a draft has its own on top of those of the live database, the past has none.
 pub(super) fn entries(tenant: &Tenant, db: &str, kind: Kind) -> Result<SharedStore> {
+    let db = &*unmarked(db);
     match (split(db), split_past(db)) {
         (Some((id, name)), _) => draft(tenant, id)?.store(name, kind),
         (_, Some((_, _, name))) => tenant.store(name, kind),
@@ -54,6 +89,7 @@ fn draft<'t>(tenant: &'t Tenant, id: &str) -> Result<TenantDraft<'t>> {
 /// `other` where `db` is: databases that a query in a draft names are those of the draft, and those
 /// that one about the past names are as they were then.
 pub(super) fn beside(db: &str, other: &str) -> String {
+    let (db, other) = (&*unmarked(db), &*unmarked(other));
     if split(other).is_some() || split_past(other).is_some() {
         return other.into();
     }
@@ -66,8 +102,8 @@ pub(super) fn beside(db: &str, other: &str) -> String {
     }
 }
 /// The live database of one in a draft.
-pub(super) fn live(db: &str) -> Option<&str> {
-    split(db).map(|(_, name)| name)
+pub(super) fn live(db: &str) -> Option<String> {
+    split(&unmarked(db)).map(|(_, name)| name.into())
 }
 fn names(docs: Option<&[impl AsRef<str>]>) -> Option<Vec<&str>> {
     docs.map(|d| d.iter().map(AsRef::as_ref).collect())
@@ -142,5 +178,29 @@ impl App {
     pub fn discard_draft(&self, draft: &str, db: Option<&str>, docs: Option<&[impl AsRef<str>]>) -> Result<()> {
         let docs = names(docs);
         self.draft(draft)?.discard(part(db, docs.as_deref())?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_with_an_agent() {
+        let mark = r#"agent:{"kind":"agent","via":"a/b","runId":"}/"}/"#;
+        for (db, plain, base) in [
+            (format!("{mark}notes"), "notes", "notes"),
+            (format!("{mark}draft:7/notes"), "draft:7/notes", "notes"),
+            (format!("draft:7/{mark}notes"), "draft:7/notes", "notes"),
+            (format!("past.trusted:5/{mark}notes"), "past.trusted:5/notes", "notes"),
+            (format!("{mark}{}notes", mark.replace("a/b", "c")), "notes", "notes"),
+        ] {
+            let (name, agent) = marked(&db).unwrap();
+            assert_eq!((&*name, agent.unwrap().via), (plain, "a/b".into()), "{db}");
+            assert_eq!((&*unmarked(&db), super::base(&db)), (plain, base.into()));
+        }
+        assert!(marked("notes").unwrap().1.is_none());
+        assert!([r#"agent:{"kind":"agent","via":"x"}"#, "agent:x/notes", "agent:"].iter().all(|db| marked(db).is_err()));
+        assert_eq!(beside(&format!("{mark}draft:7/notes"), "people"), "draft:7/people");
     }
 }

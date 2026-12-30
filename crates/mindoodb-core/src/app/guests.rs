@@ -1,6 +1,7 @@
 //! Links for people without an account: to read a copy of one document, or to hand something in. A guest needs the link
 //! and a PIN, but no tenant. See `crate::guests` for the tickets and `crate::guest` for the other side.
 use super::{full_name, App};
+use crate::clock;
 use crate::copy::CopyOptions;
 use crate::crypto::{b64, unb64};
 use crate::db::NewDoc;
@@ -12,7 +13,6 @@ use crate::rights::USER_DIRECTORY_DB;
 use crate::sealed::Reader;
 use crate::sync::HttpClient;
 use crate::trust::HEAD;
-use crate::clock;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -283,7 +283,9 @@ impl App {
                 json!({ "fields": c.fields, "files": files })
             }),
             Ask::Send { link, pin, kind, fields, files } => {
-                let file = |f: AskFile| Ok(GuestFile { file_name: f.file_name, mime_type: f.mime_type.unwrap_or_default(), data: unb64(&f.data)? });
+                let file = |f: AskFile| {
+                    Ok(GuestFile { file_name: f.file_name, mime_type: f.mime_type.unwrap_or_default(), data: unb64(&f.data)? })
+                };
                 let files = files.into_iter().map(file).collect::<Result<_>>()?;
                 Self::send_to_guest_link(&link, &pin, &kind, &GuestContent { fields, files }).map(|id| json!(id))
             }

@@ -3,7 +3,8 @@ use mindoodb_core::app::{App, GuestLinkKind, NewGuestLink};
 use std::sync::Arc;
 
 pub use mindoodb_core::app::{
-    GuestAccess, GuestContent, GuestFile, GuestLink, GuestLinkInfo, GuestLinkUse as GuestLinkUsage, GuestRefused, NewLink as CreatedGuestLink,
+    GuestAccess, GuestContent, GuestFile, GuestLink, GuestLinkInfo, GuestLinkUse as GuestLinkUsage, GuestRefused,
+    NewLink as CreatedGuestLink,
 };
 
 /// How a guest gets in with a link.

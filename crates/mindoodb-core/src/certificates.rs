@@ -28,6 +28,8 @@ pub struct Certificate {
     pub encryption_public_key: String,
     pub label: Option<String>,
     pub issued_by: String,
+    /// Signing key of the device that wrote the document. Unlike `issued_by`, nobody can claim another one.
+    pub written_by: String,
     /// The key that signed it.
     pub self_grant_key: String,
     /// When it was accepted. [`HEAD`] as long as no server has confirmed that.
@@ -65,6 +67,7 @@ impl Certificate {
             encryption_public_key: text("deviceEncryptionPublicKey")?,
             label: text("label"),
             issued_by: text("issuedBySigningPublicKey")?,
+            written_by: String::new(),
             self_grant_key: text("selfGrantPublicKey")?,
             issued_at: HEAD,
             withdrawn_at: None,
@@ -92,7 +95,7 @@ impl Certificate {
 
 /// All certificates in the store of `userdirectory`, also withdrawn ones.
 pub(crate) fn load(store: &Store, keys: &KeyRing) -> Result<Vec<Certificate>> {
-    let read = |w: Written| Some(Certificate { issued_at: w.at, withdrawn_at: w.withdrawn_at, ..Certificate::read(&w.doc, &w.value)? });
+    let read = |w: Written| Some(Certificate { issued_at: w.at, withdrawn_at: w.withdrawn_at, written_by: w.by, ..Certificate::read(&w.doc, &w.value)? });
     Ok(read_all(store, keys, PREFIX)?.into_iter().filter_map(read).collect())
 }
 

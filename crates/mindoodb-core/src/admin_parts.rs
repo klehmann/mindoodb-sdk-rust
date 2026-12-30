@@ -158,11 +158,16 @@ impl Tenant {
         for id in db.doc_ids(&[PREFIX])? {
             // Unreadable ones are none.
             let Some(v) = db.find(&id)?.and_then(|d| d.to_json().ok()).filter(|v| v["type"] == kind) else { continue };
-            let made = db.valid_metas(&id)?.into_iter().find(|m| m.entry_type == "doc_create");
-            let Some(m) = made else { continue };
+            let metas = db.valid_metas(&id)?;
+            let Some(m) = metas.iter().find(|m| m.entry_type == "doc_create") else { continue };
+            // Every device of the person may change it. A stolen one must not put its own key into a request of
+            // another, or the answer would go to it.
+            if metas.iter().any(|o| norm(&o.created_by_public_key) != norm(&m.created_by_public_key)) {
+                continue;
+            }
             // The person may have lost the device since.
             if d.is_same_person((&m.created_by_public_key, m.trusted_time(HEAD)), (&self.who.signing_public_pem, HEAD)) {
-                out.push((id, v, m.created_by_public_key));
+                out.push((id, v, m.created_by_public_key.clone()));
             }
         }
         out.sort_by_key(|(id, v, _)| (std::cmp::Reverse(v["createdAt"].as_f64().unwrap_or_default() as i64), id.clone()));
@@ -180,8 +185,8 @@ impl Tenant {
         }
         Ok(out)
     }
-    /// From now on this one counts instead of an earlier one. `admin` is encrypted with `secret`, and a new secret
-    /// makes all parts of the earlier one worthless. `devices` get a part each: this device has to be among them if
+    /// From now on this one counts instead of an earlier one. `admin` is encrypted with `secret`. The parts of
+    /// an earlier secret still open what was encrypted with that one, which others may have kept. `devices` get a part each: this device has to be among them if
     /// it shall have one.
     pub fn share_admin(&self, admin: &PrivateUserId, secret: &str, devices: &[Device]) -> Result<Shared> {
         opens(secret, admin)?;

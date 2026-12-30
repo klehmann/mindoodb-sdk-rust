@@ -3,8 +3,8 @@ use mindoodb_core::app::App;
 use std::sync::Arc;
 
 pub use mindoodb_core::app::{
-    Access, AccessRule, Admin, AdminRequest, AdminStatus, Group as MemberGroup, GroupMail, Member, MemberDevice, Operation as AccessOperation,
-    Purge, TeamMailbox, TrustedServer,
+    Access, AccessRule, Admin, AdminRequest, AdminStatus, Group as MemberGroup, GroupMail, Member, MemberDevice,
+    Operation as AccessOperation, Purge, TeamMailbox, TrustedServer,
 };
 
 /// Who is in the tenant, in which groups, and what they may do. Members can read all of it, only administrators can

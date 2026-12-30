@@ -243,7 +243,11 @@ impl<'a> Db<'a> {
         if let Some(shared) = all.get(&key).filter(|s| s.is_of(&self.store)) {
             return Ok(HistoryIndex { db: self.clone(), shared: shared.clone() });
         }
-        let index = Index::new(Kept::new(self.loose_dir().as_deref())?);
+        // Nobody else has it yet, so its lock is not needed for that.
+        let index = match self.kept_history() {
+            Some(index) => index,
+            None => Index::new(Kept::new(self.loose_dir().as_deref())?),
+        };
         let shared = Arc::new(Shared {
             store: self.store.clone(),
             updating: Mutex::default(),
@@ -252,9 +256,12 @@ impl<'a> Db<'a> {
             replayed: AtomicUsize::new(0),
         });
         all.insert(key, shared.clone());
-        let h = HistoryIndex { db: self.clone(), shared };
-        h.open_file();
-        Ok(h)
+        Ok(HistoryIndex { db: self.clone(), shared })
+    }
+    /// What was read before the last start.
+    fn kept_history(&self) -> Option<Index> {
+        let key = self.tenant.cache_file_key(&format!("{}/history", self.id));
+        Kept::open(&self.history_file()?, &key).ok().map(Index::new)
     }
     /// The configuration everyone uses for this database. None if there is none.
     pub fn history_setup(&self) -> Result<Option<HistoryConfig>> {
@@ -712,10 +719,8 @@ impl HistoryIndex<'_> {
     // ---- the file
 
     fn open_file(&self) {
-        let Some(path) = self.db.history_file() else { return };
-        let key = self.db.tenant.cache_file_key(&format!("{}/history", self.db.id));
-        if let Ok(table) = Kept::open(&path, &key) {
-            *self.index() = Index::new(table);
+        if let Some(index) = self.db.kept_history() {
+            *self.index() = index;
         }
     }
     /// What was read is on disk at once. This puts the last of it where a loss of power cannot

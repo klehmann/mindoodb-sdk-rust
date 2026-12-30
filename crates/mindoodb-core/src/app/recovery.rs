@@ -136,6 +136,10 @@ impl App {
             };
             match done {
                 Err(e) if e.downcast_ref::<RecoveryError>().is_some_and(|e| e.problem == Problem::DeviceNotOnGrant) => return Ok(None),
+                Err(e) if e.is::<crate::transfer::RateLimited>() => {
+                    super::slowed(dir, &e);
+                    return Ok(None);
+                }
                 done => done?,
             };
             (w.server, w.tenant) = (Some(server), Some(r.tenant_id));

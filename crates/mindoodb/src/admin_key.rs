@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{MemberDevice, Result};
 use mindoodb_core::app::App;
 use std::sync::Arc;
 
@@ -29,10 +29,19 @@ impl AdminKey {
     }
     /// Gives each device of the person a part, and returns a sheet to print: with it, one device alone can open the key,
     /// also a new one after all others were lost. Nobody can show it again. It needs the server, a second device, and the
-    /// whole or an open key. Do it again after a device was lost, once that one is removed: all earlier parts and sheets
-    /// are worthless then. A device that is added while the key is open gets a part too.
+    /// whole or an open key. Do it again after a device was lost, once that one is removed, and destroy the earlier sheet:
+    /// the key stays the same, so a lost device and that sheet still open it. A device that is added while the key is open gets a part too.
+    ///
+    /// All of the person's devices get a part. It fails if a device that has been removed had added some of them, since a
+    /// thief may have done it: look at `added_by` of your own `devices` in `members`, remove those you do not know, and
+    /// take [`share_with`](Self::share_with).
     pub fn share(&self) -> Result<AdminKeySheet> {
-        Ok(self.0.share_admin_key()?)
+        Ok(self.0.share_admin_key(None)?)
+    }
+    /// [`share`](Self::share) with these devices and this one.
+    pub fn share_with(&self, devices: &[MemberDevice]) -> Result<AdminKeySheet> {
+        let ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
+        Ok(self.0.share_admin_key(Some(&ids))?)
     }
     /// Asks the other devices of the person to open the key here. They show the reason. After a [`sync`](crate::Tenant::sync)
     /// there and one here, [`state`](Self::state) has the answer. Nobody answers after ten minutes.

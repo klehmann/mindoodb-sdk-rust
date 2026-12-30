@@ -30,6 +30,7 @@ mod draft;
 mod edit;
 mod error;
 mod guests;
+mod history;
 mod keys;
 mod live;
 mod navigator;
@@ -42,18 +43,24 @@ mod view;
 
 pub use admin_key::{AdminAccess, AdminKey, AdminKeyRequest, AdminKeySheet, AdminKeyState};
 pub use administration::{
-    Access, AccessOperation, AccessRule, Admin, AdminRequest, AdminStatus, Administration, GroupMail, Member, MemberDevice, MemberGroup, Purge,
-    TeamMailbox, TrustedServer,
+    Access, AccessOperation, AccessRule, Admin, AdminRequest, AdminStatus, Administration, GroupMail, Member, MemberDevice, MemberGroup,
+    Purge, TeamMailbox, TrustedServer,
 };
 pub use database::{
-    Attachment, Change, ChangedDocument, ChangedDocuments, Conflict, Copying, Database, Doc, FileWriter, History, Hit, ReadableFile,
-    Reader, UnreadFile,
+    Attachment, Change, ChangedDocument, ChangedDocuments, Conflict, Copying, Creating, Database, Doc, FileWriter, History, Hit,
+    ReadableFile, Reader, UnreadFile,
 };
 pub use draft::{Draft, DraftChanges, DraftDifference, DraftDocument, DraftField, DraftKind};
 pub use edit::{EditableText, Edits, Place, Span};
 pub use error::{Error, Result};
 pub use guests::{
-    CreatedGuestLink, GuestAccess, GuestContent, GuestFile, GuestLink, GuestLinkInfo, GuestLinkOptions, GuestLinkUsage, GuestRefused, Guests,
+    CreatedGuestLink, GuestAccess, GuestContent, GuestFile, GuestLink, GuestLinkInfo, GuestLinkOptions, GuestLinkUsage, GuestRefused,
+    Guests,
+};
+pub use history::{
+    Agent, AgentRun, AgentRunDocument, AgentRuns, AgentRunsQuery, Bucket, ChangeStat, ChangeStats, ChangesBy, Durations, Entries, Entry,
+    HistoryCoverage, HistoryQuery, HistoryRange, HistoryRow, HistoryRows, HistorySetup, HistoryTime, Transition, Transitions, Trend,
+    TrendPoint, TrendQuery, ValueDuration,
 };
 pub use keys::{Keys, NamedKey};
 pub use live::{Live, Subscription};

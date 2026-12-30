@@ -84,7 +84,14 @@ pub enum Service {
 impl PublishedApp {
     /// For nobody yet.
     pub fn new(id: &str) -> Self {
-        Self { id: id.into(), version: String::new(), title: String::new(), comment: None, data: Value::Null, audience: Audience::default() }
+        Self {
+            id: id.into(),
+            version: String::new(),
+            title: String::new(),
+            comment: None,
+            data: Value::Null,
+            audience: Audience::default(),
+        }
     }
 }
 impl SyncSetup {

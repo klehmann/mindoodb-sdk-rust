@@ -443,6 +443,75 @@ fn more_with_documents() -> Result<()> {
 }
 
 #[test]
+fn agents_and_history() -> Result<()> {
+    let dir = Dir::new();
+    let team = Tenant::create(dir.at("t"), "Our team", "anna/team", "secret")?;
+    let deals = team.database("deals");
+    assert!(deals.history_setup()?.is_none() && deals.agent_runs(&AgentRunsQuery::default()).is_err());
+    let setup = HistorySetup { coalesce_agent_runs: true, retention_days: Some(30.0), ..HistorySetup::of(&["state", "amount"]) };
+    deals.set_history_setup(Some(&setup))?;
+    assert_eq!(deals.history_setup()?, Some(setup));
+
+    let start = Timestamp::now();
+    let agent = Agent { model: Some("large".into()), tool: Some("deals/close".into()), run_id: Some("r1".into()), ..Agent::new("mcp") };
+    let id =
+        deals.create_with(&json!({ "state": Atomic("open"), "amount": 5 }), &Creating { id_prefix: Some("deal"), ..Default::default() })?;
+    deals.create(&json!({ "state": Atomic("open") }))?;
+    assert!(id.starts_with("deal_"));
+    assert!(deals.create_with(&json!({}), &Creating { id_prefix: Some("Deal!"), ..Default::default() }).is_err());
+    assert_eq!(deals.query::<Object>(Query::new().id_prefix("deal"))?.len(), 1);
+    sleep(Duration::from_millis(5));
+    let draft = team.create_draft(None)?;
+    draft.database("deals").as_agent(&agent).edit(&id, |d| _ = d.set("state", Atomic("won")))?;
+    draft.commit(None, None)?;
+    sleep(Duration::from_millis(5));
+    let confirmed = Agent { confirmed: true, run_id: None, ..agent.clone() };
+    deals.as_agent(&confirmed).update(&id, &json!({ "amount": 7 }))?;
+    assert!(deals.as_agent(&Agent::new("")).create(&json!({})).is_err());
+    let agents: Vec<_> = deals.history(&id, 0, 50)?.changes.into_iter().map(|c| c.agent).collect();
+    assert_eq!(agents, [None, Some(agent.clone()), Some(confirmed)]);
+
+    let end = Timestamp(Timestamp::now().0 + 1);
+    let of_deal = HistoryQuery { doc_id: Some(id.clone()), fields: Some(vec!["state".into()]), ..Default::default() };
+    let found = deals.query_history(&of_deal)?;
+    assert_eq!(found.coverage, HistoryCoverage::Partial); // There may have been more before the 30 days.
+    assert_eq!((found.total, found.rows[0].value.as_str(), found.rows[1].value.as_str()), (2, Some("open"), Some("won")));
+    assert_eq!((found.rows[0].valid_to, found.rows[1].valid_to), (Some(found.rows[1].valid_from), None));
+    assert_eq!((found.rows[1].agent.as_ref(), found.rows[1].by.as_str()), (Some(&agent), "cn=anna/o=team"));
+    let then = HistoryQuery { time: HistoryTime::AsOf(found.rows[1].valid_from), ..of_deal.clone() };
+    assert_eq!(deals.query_history(&then)?.rows[0].value, "open");
+    let agents = HistoryQuery { by_agent: Some(true), newest_first: true, ..Default::default() };
+    assert_eq!(deals.query_history(&agents)?.rows.iter().map(|r| &r.value).collect::<Vec<_>>(), [&json!(7), &json!("won")]);
+
+    let runs = deals.agent_runs(&AgentRunsQuery { limit: Some(1), ..Default::default() })?;
+    assert!(runs.runs[0].confirmed && runs.runs[0].run_id.is_none() && runs.next.is_some());
+    let runs = deals.agent_runs(&AgentRunsQuery { after: runs.next, range: Some((start, end)), ..Default::default() })?;
+    assert_eq!((runs.runs[0].run_id.as_deref(), &runs.runs[0].docs[0].doc_id, runs.next), (Some("r1"), &id, None));
+
+    let range = HistoryRange { id_prefix: Some("deal".into()), ..HistoryRange::new(start, end) };
+    let values = deals.durations("state", &range)?.values;
+    assert!(values.len() == 2 && values.iter().all(|v| v.count == 1 && v.docs == 1 && v.total_ms > 0));
+    let ways = deals.transitions("state", &range)?.transitions;
+    assert!(ways.iter().any(|t| t.from == Some("open".into()) && t.to == "won" && t.avg_after_ms.is_some()));
+    let sum = json!({ "sum": { "op": "sum", "field": "amount" } }).as_object().unwrap().clone();
+    let wins = HistoryRange { filter: Some(field("state").eq("won")), ..range.clone() };
+    let trend = deals.trend(&TrendQuery { group_by: Some("state".into()), totals: sum, ..TrendQuery::new(wins, Bucket::Day) })?;
+    let last = trend.points.last().unwrap();
+    assert_eq!((last.key.as_str(), last.count, last.totals["sum"].as_f64()), (Some("won"), 1, Some(7.0)));
+    let stats = deals.change_stats(ChangesBy::Agent, &range, None, None)?;
+    assert_eq!((stats.stats[0].key.as_str(), stats.stats[0].changes, stats.coverage), ("agent", 2, HistoryCoverage::Full));
+
+    let first = deals.scan_entries(None, 1)?;
+    assert!(first.more && first.entries[0].by == "cn=anna/o=team" && first.entries[0].received_at.is_none());
+    let rest = deals.scan_entries(Some(&first.next), 100)?;
+    assert!(!rest.more && rest.entries.iter().filter(|e| e.doc_id == id).count() >= 2);
+    assert!(deals.scan_entries(Some(&rest.next), 100)?.entries.is_empty());
+    deals.set_history_setup(None)?;
+    assert_eq!(deals.history_setup()?, None);
+    Ok(())
+}
+
+#[test]
 fn near_in_meaning_and_on_the_map() -> Result<()> {
     let dir = Dir::new();
     let films = Tenant::create(dir.at("t"), "Our team", "anna/team", "secret")?.database("films");
@@ -593,7 +662,11 @@ fn all_ways_into_a_tenant() -> Result<()> {
     // The administrator's key in parts.
     let access = |team: &Tenant| team.admin_key().state().unwrap().access;
     assert_eq!(access(&anna), AdminAccess::Whole);
-    let sheet = anna.admin_key().share()?;
+    let own = anna.administration().members()?.into_iter().find(|m| m.is_me).unwrap().devices;
+    let phone = own.iter().find(|d| d.is_this).unwrap();
+    assert_eq!((own.len(), own.iter().find_map(|d| d.added_by.as_ref()), &phone.added_by), (2, Some(&phone.id), &None));
+    assert!(anna.admin_key().share_with(&[]).is_err());
+    let sheet = anna.admin_key().share_with(&own)?;
     assert!(sheet.devices.len() == 2 && sheet.devices.contains(&"Tablet".to_string()));
     anna.admin_key().lock();
     assert!(access(&anna) == AdminAccess::Locked && anna.is_admin());

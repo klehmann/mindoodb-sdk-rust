@@ -1,6 +1,6 @@
 use crate::live::{Live, Subscription};
 use crate::navigator::{MergedList, Navigate, ViewNavigator};
-use crate::{AccessOperation, EditableText, Edits, Error, Object, Place, Query, Result, Timestamp, Value, ViewPage, ViewRows};
+use crate::{AccessOperation, Agent, EditableText, Edits, Error, Object, Place, Query, Result, Timestamp, Value, ViewPage, ViewRows};
 use mindoodb_core::app::{self, App};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,9 @@ pub struct Change {
     /// Empty if the device is not known here.
     pub by: String,
     pub deleted: bool,
+    /// Who wrote it for them, see [`Database::as_agent`].
+    #[serde(rename = "attribution")]
+    pub agent: Option<Agent>,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct History {
@@ -112,6 +115,17 @@ pub struct UnreadFile {
     pub file_name: String,
     pub mime_type: String,
     pub size: u64,
+}
+/// How [`Database::create_with`] does it.
+#[derive(Clone, Debug, Default)]
+pub struct Creating<'a> {
+    /// The id starts with it and `_`: small letters and digits, a letter first, at most ten. For databases with several
+    /// kinds of documents, see [`Query::id_prefix`].
+    pub id_prefix: Option<&'a str>,
+    /// As in [`Database::create_for`].
+    pub readers: Option<&'a [&'a str]>,
+    /// As in [`Database::create_with_key`].
+    pub key: Option<&'a str>,
 }
 /// How [`Database::copy`] does it.
 #[derive(Clone, Debug, Default)]
@@ -187,7 +201,7 @@ impl Database {
     pub fn name(&self) -> &str {
         &self.name
     }
-    fn ask<T: DeserializeOwned>(&self, request: Value) -> Result<T> {
+    pub(crate) fn ask<T: DeserializeOwned>(&self, request: Value) -> Result<T> {
         Ok(serde_json::from_str(&self.core.documents(&self.name, &request.to_string())?)?)
     }
 
@@ -196,6 +210,11 @@ impl Database {
     /// Returns the id of the new document.
     pub fn create(&self, fields: &impl Serialize) -> Result<String> {
         Ok(self.core.create_doc(&self.name, &serde_json::to_string(fields)?)?)
+    }
+    /// The same with a prefix for the id, readers or a key.
+    pub fn create_with(&self, fields: &impl Serialize, how: &Creating) -> Result<String> {
+        let fields = serde_json::to_value(fields)?;
+        self.ask(json!({ "do": "create", "fields": fields, "idPrefix": how.id_prefix, "readers": how.readers, "key": how.key }))
     }
     /// None if there is no such document.
     pub fn document<T: DeserializeOwned>(&self, id: &str) -> Result<Option<T>> {

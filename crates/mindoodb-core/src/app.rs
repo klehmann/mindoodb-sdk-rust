@@ -23,6 +23,7 @@ mod show;
 mod team;
 mod upkeep;
 mod walk;
+pub use crate::guest::GuestRefused;
 pub use admin::{Access, AccessRule, Group, Member, MemberDevice, Operation};
 pub use admins::{Admin, AdminRequest, AdminStatus};
 pub use clients::{Audience, GroupMail, PublishedApp, Service, SyncSetup, SyncedDatabase, TeamMailbox};
@@ -30,10 +31,7 @@ pub use direct::Device;
 pub use files::FileReader;
 #[cfg(not(target_family = "wasm"))]
 pub use files::FileWriter;
-pub use guests::{
-    GuestAccess, GuestContent, GuestFile, GuestLink, GuestLinkInfo, GuestLinkKind, GuestLinkUse, NewGuestLink, NewLink,
-};
-pub use crate::guest::GuestRefused;
+pub use guests::{GuestAccess, GuestContent, GuestFile, GuestLink, GuestLinkInfo, GuestLinkKind, GuestLinkUse, NewGuestLink, NewLink};
 pub use host::{Part, With};
 pub use local::{LocalDatabase, OnlyHere, Wiped};
 pub use named_keys::NamedKey;
@@ -79,6 +77,12 @@ const KEYS: &str = "keys.bag";
 const NEXT_KEYS: &str = "keys.next";
 /// Until when servers want to be left alone by those that wait here to be let in.
 static SLOWED: Mutex<BTreeMap<PathBuf, i64>> = Mutex::new(BTreeMap::new());
+/// The server at which the device in `dir` asks wants to be left alone for a while.
+fn slowed(dir: &Path, e: &anyhow::Error) {
+    let wait = e.downcast_ref::<RateLimited>().and_then(|r| r.wait).map_or(60, |w| w.as_secs().max(1));
+    let until = crate::now_ms().saturating_add(i64::try_from(wait).unwrap_or(i64::MAX).saturating_mul(1000));
+    SLOWED.lock().unwrap().insert(dir.into(), until);
+}
 const REQUEST: &str = "request.json";
 const STORAGE: &str = "storage.json";
 
@@ -350,8 +354,7 @@ impl App {
         // Servers answer an address only a few times in a minute.
         let mut found = match discover(&server, &w.user.unlock(password)?) {
             Err(e) if e.is::<RateLimited>() => {
-                let wait = e.downcast_ref::<RateLimited>().and_then(|r| r.wait).map_or(60, |w| w.as_secs().max(1));
-                SLOWED.lock().unwrap().insert(dir.into(), crate::now_ms() + i64::try_from(wait)?.saturating_mul(1000));
+                slowed(dir, &e);
                 vec![]
             }
             found => {
@@ -483,7 +486,11 @@ impl App {
     /// For what only an administrator may do. None on devices that joined, and where the key is locked, see
     /// `App::admin_key`.
     pub fn admin(&self) -> Option<Arc<Identity>> {
-        let who = self.admin.lock().unwrap().open()?;
+        let who = {
+            let mut state = self.admin.lock().unwrap();
+            state.close_if_over();
+            state.open()?
+        };
         // A key of one's own counts as long as the founder says so.
         let counts = || self.tenant.directory().is_ok_and(|d| d.is_admin_at(&who.signing_public_pem, HEAD));
         (self.is_founder(&who) || counts()).then_some(who)
@@ -596,7 +603,7 @@ impl App {
         // One that cannot be opened may be there later.
         dbs.iter().filter_map(|db| self.db(db).ok()).for_each(|db| watch.add(&db));
         // A draft also shows what comes into the live ones.
-        dbs.iter().filter_map(|db| self.db(draft::live(db)?).ok()).for_each(|db| watch.add(&db));
+        dbs.iter().filter_map(|db| self.db(&draft::live(db)?).ok()).for_each(|db| watch.add(&db));
         Ok(watch)
     }
 

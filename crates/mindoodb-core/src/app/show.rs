@@ -234,6 +234,7 @@ impl Source {
 }
 /// Those a view with this design shows, with the tenant if it is another one.
 pub(super) fn databases(here: &str, db: &str, design: &str) -> BTreeSet<(Option<String>, String)> {
+    let db = &*super::draft::unmarked(db);
     let Ok(Design { mut sources, filing, .. }) = serde_json::from_str(design) else { return [(None, db.into())].into() };
     if sources.is_empty() {
         sources.push(Source { db: db.into(), ..Default::default() });
@@ -314,15 +315,11 @@ impl App {
     /// Returns `{ "changes": [..], "next": number or null }`.
     pub fn history(&self, db: &str, id: &str, from: usize, limit: usize) -> Result<String> {
         let page = self.db(db)?.history_page(id, from, limit, true)?;
-        let mut names = BTreeMap::new();
+        let mut names = Names::of(&self.tenant);
         let mut changes = vec![];
         for Event { entry, deleted, attribution } in page.events {
-            let key = &entry.created_by_public_key;
-            if !names.contains_key(key) {
-                names.insert(key.clone(), self.tenant.holder(key)?.map(|h| h.username).unwrap_or_default());
-            }
             changes.push(Change {
-                by: names[key].clone(),
+                by: names.get(&entry.created_by_public_key)?,
                 id: entry.id,
                 kind: entry.entry_type,
                 at: entry.created_at,
@@ -342,6 +339,24 @@ impl App {
         self.db(db)?.restore(id, change).map(|_| ())
     }
 }
+/// Of the people behind devices. Empty if nobody here knows the device.
+pub(super) struct Names<'t> {
+    tenant: &'t Tenant,
+    known: BTreeMap<String, String>,
+}
+impl<'t> Names<'t> {
+    pub fn of(tenant: &'t Tenant) -> Self {
+        Self { tenant, known: BTreeMap::new() }
+    }
+    pub fn get(&mut self, key: &str) -> Result<String> {
+        if let Some(name) = self.known.get(key) {
+            return Ok(name.clone());
+        }
+        let name = self.tenant.holder(key)?.map(|h| h.username).unwrap_or_default();
+        self.known.insert(key.into(), name.clone());
+        Ok(name)
+    }
+}
 /// A database of a view of `db`, which may belong to a draft.
 fn shown<'a>(here: &'a Tenant, db: &str, elsewhere: Option<&'a Arc<Tenant>>, name: &str) -> Result<Db<'a>> {
     match elsewhere {
@@ -351,6 +366,8 @@ fn shown<'a>(here: &'a Tenant, db: &str, elsewhere: Option<&'a Arc<Tenant>>, nam
 }
 /// A view that is up to date. Its rows stay on this device.
 pub(super) fn open_view<T>(here: &Tenant, db: &str, design: &str, f: impl FnOnce(&View, Stats) -> Result<T>) -> Result<T> {
+    // Whoever reads it sees the same.
+    let db = &*super::draft::unmarked(db);
     let mut made: Value = serde_json::from_str(design).context("the view is not valid")?;
     let design: Design = serde_json::from_value(made.clone()).context("the view is not valid")?;
     let mut view = View::of(design.columns);

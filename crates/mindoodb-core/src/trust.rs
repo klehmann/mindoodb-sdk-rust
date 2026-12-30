@@ -526,10 +526,12 @@ impl Directory {
         // What a device signed before the person withdrew its certificate stays valid.
         let granted = self.is_granted_at(by, if self.enforced { at } else { HEAD }) || receipt && self.is_certified_at(by, at)
             // Otherwise a replica set up after an administrator revoked the device could
-            // not read the person's key, and an administrator's key in parts was lost with it.
+            // not read the person's key, and an administrator's key in parts was lost with it. And
+            // the person could not take back a sheet that a lost device had made, or a
+            // device that it had added.
             || receipt
                 && db_id == crate::rights::USER_DIRECTORY_DB
-                && ["userkey_", "wks_"].iter().any(|p| m.doc_id.starts_with(p))
+                && ["userkey_", "wks_", "rcv_", "rpp_", "dcert_"].iter().any(|p| m.doc_id.starts_with(p))
                 && self.is_granted_at(by, at);
         if !granted
             && !self.is_admin_at(&m.created_by_public_key, at)
