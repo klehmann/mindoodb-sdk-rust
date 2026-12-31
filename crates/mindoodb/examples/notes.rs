@@ -12,7 +12,8 @@ notes DIRECTORY join LINK NAME DEVICE    ask to be let into one, then wait for i
 notes DIRECTORY add TEXT
 notes DIRECTORY list [WORDS]
 notes DIRECTORY done NUMBER              as in the list
-notes DIRECTORY publish URL FILE         put it on a server, FILE is the identity of who may do that
+notes DIRECTORY publish URL [FILE]       put it on a server, FILE is the identity of who may do that,
+                                         not needed if anybody may, as on https://demo-server1.mindoodb.com
 notes DIRECTORY invite                   make a link
 notes DIRECTORY requests                 let in those who followed it
 notes DIRECTORY sync
@@ -99,6 +100,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         ("publish", [url, file]) => {
             team.publish(url, Some((&std::fs::read_to_string(file)?, &secret("SERVER_PASSWORD", "Password of the identity:")?)))?;
+            team.sync(&["notes"])?;
+        }
+        ("publish", [url]) => {
+            team.publish(url, None)?;
             team.sync(&["notes"])?;
         }
         ("invite", []) => println!("{}", team.invite(None, 7, None)?),

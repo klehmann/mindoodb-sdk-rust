@@ -64,7 +64,7 @@ impl App {
         let mut account = self.account.lock().unwrap();
         self.check_password_is_ours(&account)?;
         let is_right = account.user.unlock(password).is_ok();
-        ensure!(is_right, "the password is wrong");
+        ensure!(is_right, crate::error::WrongPassword("the password is wrong"));
         if account.admin.is_none() {
             let made = PrivateUserId::create(&account.user.username, password)?;
             let who = made.unlock(password)?;

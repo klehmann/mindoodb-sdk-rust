@@ -4,7 +4,8 @@ use crate::crypto::{b64, unb64};
 use crate::entry::{Entry, EntryMeta};
 use crate::lock::Mutex;
 use crate::store::{Cursor, ScanFilter, Store};
-use crate::transfer::{head_of, Peer};
+use crate::transfer::{head_of, Head, Peer};
+use crate::visible::Visible;
 use anyhow::{bail, ensure, Context, Result};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -82,25 +83,50 @@ pub(crate) fn read<T: DeserializeOwned>(mut v: Value) -> Result<T> {
     Ok(serde_json::from_value(v)?)
 }
 
-/// Answers a call for a store of the database `db`, see `answer_for_store`.
-pub fn answer(method: &str, args: &[Value], db: &str, store: &Mutex<Store>, to: &dyn Peer, methods: &[&str]) -> Result<Value> {
+/// Answers a call for a store of the database `db`, see `answer_for_store`. `seen` is what the other side may see.
+pub fn answer(
+    method: &str,
+    args: &[Value],
+    db: &str,
+    (store, seen): (&Mutex<Store>, &Visible),
+    to: &dyn Peer,
+    methods: &[&str],
+) -> Result<Value> {
     // A draft is nobody else's business.
     store.identity()?;
-    answer_here(method, args, db, store, to, methods)
+    answer_here(method, args, db, (store, seen), to, methods)
 }
 /// The same for whoever may see drafts, too.
-pub(crate) fn answer_here(method: &str, args: &[Value], db: &str, store: &Mutex<Store>, to: &dyn Peer, methods: &[&str]) -> Result<Value> {
+pub(crate) fn answer_here(
+    method: &str,
+    args: &[Value],
+    db: &str,
+    (store, seen): (&Mutex<Store>, &Visible),
+    to: &dyn Peer,
+    methods: &[&str],
+) -> Result<Value> {
     let name = method.strip_prefix("store.").unwrap_or(method);
     ensure!(STORE_METHODS.contains(&name) && methods.contains(&name), "Iroh store method {method} is not allowed");
     let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
     let ids = |i: usize| read::<Option<Vec<String>>>(arg(i)).map(Option::unwrap_or_default);
     let text = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default();
+    // The store is locked for each step apart: what is seen may depend on another one.
+    let meta = |id: &str| {
+        let found = store.lock().unwrap().get_meta(id)?;
+        Ok::<_, anyhow::Error>(seen.only(store, found.into_iter().collect())?.pop())
+    };
+    let shown = |ids: Vec<String>| {
+        if seen.is_all() {
+            return Ok(ids);
+        }
+        ids.into_iter().filter_map(|id| meta(&id).map(|m| m.map(|m| m.id)).transpose()).collect::<Result<Vec<_>>>()
+    };
     let new = |f: ScanFilter, known: Vec<String>| {
         let known: HashSet<String> = known.into_iter().collect();
         let (mut out, mut cursor) = (vec![], None);
         loop {
             let page = store.lock().unwrap().scan_filtered(cursor.as_ref(), PAGE, &f)?;
-            out.extend(page.entries.into_iter().filter(|m| !known.contains(&m.id)));
+            out.extend(seen.only(store, page.entries)?.into_iter().filter(|m| !known.contains(&m.id)));
             cursor = page.next;
             if !page.more {
                 return metas_json(&out);
@@ -108,12 +134,20 @@ pub(crate) fn answer_here(method: &str, args: &[Value], db: &str, store: &Mutex<
         }
     };
     let plan = |id: &str| {
-        let p = store.lock().unwrap().plan(id)?;
+        let p = if seen.is_all() {
+            store.lock().unwrap().plan(id)?
+        } else {
+            let metas = store.lock().unwrap().doc_metas(id)?;
+            crate::plan::plan(id, &seen.only(store, metas)?)
+        };
         Ok::<_, anyhow::Error>(json!({ "docId": id, "snapshotEntryId": p.snapshot, "entryIdsToApply": p.apply }))
     };
     Ok(match name {
         "getIdBloomSummary" => serde_json::to_value(store.lock().unwrap().bloom()?)?,
-        "getStoreHead" => serde_json::to_value(head_of(&store.lock().unwrap())?)?,
+        "getStoreHead" => {
+            let head = head_of(&store.lock().unwrap())?;
+            serde_json::to_value(Head { epoch: seen.epoch(&head.epoch), ..head })?
+        }
         "scanEntriesSince" => {
             let (cursor, f) = (read::<Option<Cursor>>(arg(0))?, arg(2));
             let filter = ScanFilter {
@@ -123,14 +157,28 @@ pub(crate) fn answer_here(method: &str, args: &[Value], db: &str, store: &Mutex<
                 created_until: f["creationDateUntil"].as_i64(),
             };
             let limit = arg(1).as_u64().map_or(PAGE, |n| (n as usize).clamp(1, PAGE));
-            let s = store.lock().unwrap();
-            let p = s.scan_filtered(cursor.as_ref(), limit, &filter)?;
-            json!({ "entries": metas_json(&p.entries)?, "nextCursor": p.next, "hasMore": p.more, "epoch": s.epoch })
+            let (p, epoch) = {
+                let s = store.lock().unwrap();
+                (s.scan_filtered(cursor.as_ref(), limit, &filter)?, seen.epoch(&s.epoch))
+            };
+            let (entries, mut next) = (seen.only(store, p.entries)?, p.next);
+            // The cursor must not name an entry that is hidden. Each place in the order belongs to one
+            // entry, so anything behind all ids does as well.
+            if let Some(c) = next.as_mut().filter(|c| cursor.as_ref() != Some(*c) && entries.last().is_none_or(|m| m.id != c.id)) {
+                c.id = char::MAX.into();
+            }
+            json!({ "entries": metas_json(&entries)?, "nextCursor": next, "hasMore": p.more, "epoch": epoch })
         }
         "hasEntries" => {
             let asked = ids(0)?;
             let here = store.lock().unwrap().present(&asked)?;
-            json!(asked.into_iter().filter(|id| here.contains(id)).collect::<Vec<_>>())
+            let mut known: Vec<String> = asked.into_iter().filter(|id| here.contains(id)).collect();
+            if seen.has_revoked() {
+                // Not whose document it is: whoever asks has the entry, and would offer it again and again.
+                let metas = known.iter().map(|id| store.lock().unwrap().get_meta(id)).collect::<Result<Vec<_>>>()?;
+                known = metas.into_iter().flatten().filter(|m| !seen.is_revoked(m)).map(|m| m.id).collect();
+            }
+            json!(known)
         }
         "findNewEntries" => new(ScanFilter::default(), ids(0)?)?,
         "findNewEntriesForDoc" => new(ScanFilter { doc_id: Some(text(1).into()), ..Default::default() }, ids(0)?)?,
@@ -139,14 +187,18 @@ pub(crate) fn answer_here(method: &str, args: &[Value], db: &str, store: &Mutex<
             new(ScanFilter { entry_types: vec![text(0).into()], created_from: from, created_until: until, ..Default::default() }, vec![])?
         }
         "getEntries" => {
-            let found = store.lock().unwrap().get(&ids(0)?)?;
+            let asked = shown(ids(0)?)?;
+            let found = store.lock().unwrap().get(&asked)?;
             Value::Array(found.iter().map(entry_json).collect::<Result<_>>()?)
         }
-        "getEntryMetadata" => match store.lock().unwrap().get_meta(text(0))? {
+        "getEntryMetadata" => match meta(text(0))? {
             Some(m) => metas_json(&[m])?[0].take(),
             None => Value::Null,
         },
-        "getAllIds" => json!(store.lock().unwrap().all_ids()?),
+        "getAllIds" => {
+            let all = store.lock().unwrap().all_ids()?;
+            json!(shown(all)?)
+        }
         "putEntries" => {
             let Value::Array(all) = arg(0) else { bail!("putEntries needs entries") };
             let ack = to.put(all.into_iter().map(read_entry).collect::<Result<_>>()?)?;
@@ -162,7 +214,11 @@ pub(crate) fn answer_here(method: &str, args: &[Value], db: &str, store: &Mutex<
         "resolveDependencies" => {
             let o = arg(1);
             let depth = o["maxDepth"].as_u64().map(|d| d as usize);
-            json!(store.lock().unwrap().resolve(text(0), o["stopAtEntryType"].as_str(), depth)?)
+            if !seen.is_all() && meta(text(0))?.is_none() {
+                return Ok(json!([]));
+            }
+            let found = store.lock().unwrap().resolve(text(0), o["stopAtEntryType"].as_str(), depth)?;
+            json!(shown(found)?)
         }
         "planDocumentMaterialization" => plan(text(0))?,
         _ => json!({ "plans": ids(0)?.iter().map(|id| plan(id)).collect::<Result<Vec<_>>>()? }),

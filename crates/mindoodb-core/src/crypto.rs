@@ -467,7 +467,10 @@ pub fn derive_key(password: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
 pub fn unlock_key(k: &EncryptedPrivateKey, password: &str, purpose: &str) -> Result<Vec<u8>> {
     let salt = [unb64(&k.salt)?, purpose.into()].concat();
     let data = [unb64(&k.ciphertext)?, unb64(&k.tag)?].concat();
-    aes_open(&derive_key(password, &salt, stored_iterations(&k.iterations)), &unb64(&k.iv)?, &data)
+    let (key, iv) = (derive_key(password, &salt, stored_iterations(&k.iterations)), unb64(&k.iv)?);
+    ensure!(iv.len() == 12, "IV must be 12 bytes");
+    // The key and the IV have the right length, so all that is left is the password.
+    aes_open(&key, &iv, &data).map_err(|_| crate::error::WrongPassword::HERE.into())
 }
 pub fn lock_key(plain: &[u8], password: &str, purpose: &str) -> Result<EncryptedPrivateKey> {
     let (salt, iv) = (random::<16>(), random::<12>());

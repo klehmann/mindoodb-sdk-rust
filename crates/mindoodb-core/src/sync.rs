@@ -312,6 +312,14 @@ impl HttpClient {
         let url = format!("{}/sync/{}/events?dbId={}", self.base, self.kind.name(), escape(&self.db));
         Ok(Some((url, self.token(refused)?)))
     }
+    /// The same with the messages of this database. `stream`: whose own ones are left out.
+    pub(crate) fn live_address(&self, stream: &str, refused: Option<&str>) -> Result<Option<(String, String)>> {
+        if !self.capabilities()?.supports_live_channel {
+            return Ok(None);
+        }
+        let address = self.news_address(refused)?;
+        Ok(address.map(|(url, token)| (format!("{url}&client={}&live={}", escape(stream), escape(&self.db)), token)))
+    }
     fn get_json(&self, path: &str) -> Result<Value> {
         let url = format!("{}/{path}", self.base);
         self.signed_in(|t| {

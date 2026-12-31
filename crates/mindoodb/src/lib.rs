@@ -47,12 +47,12 @@ pub use administration::{
     Purge, TeamMailbox, TrustedServer,
 };
 pub use database::{
-    Attachment, Change, ChangedDocument, ChangedDocuments, Conflict, Copying, Creating, Database, Doc, FileWriter, History, Hit,
-    ReadableFile, Reader, UnreadFile,
+    Attachment, BulkChange, Change, ChangedDocument, ChangedDocuments, Conflict, Copying, Creating, Database, Doc, FileWriter, History,
+    Hit, ReadableFile, Reader, UnreadFile,
 };
 pub use draft::{Draft, DraftChanges, DraftDifference, DraftDocument, DraftField, DraftKind};
 pub use edit::{EditableText, Edits, Place, Span};
-pub use error::{Error, Result};
+pub use error::{Error, ErrorKind, Result};
 pub use guests::{
     CreatedGuestLink, GuestAccess, GuestContent, GuestFile, GuestLink, GuestLinkInfo, GuestLinkOptions, GuestLinkUsage, GuestRefused,
     Guests,
@@ -63,7 +63,7 @@ pub use history::{
     TrendPoint, TrendQuery, ValueDuration,
 };
 pub use keys::{Keys, NamedKey};
-pub use live::{Live, Subscription};
+pub use live::{Live, LiveChannel, LiveMessage, Subscription};
 pub use navigator::{Children, MergedList, Navigate, Only, RowMarks, ViewNavigator, ViewUpdate};
 pub use provisioning::{Audience, Provisioning, PublishedApp, Service, SyncSetup, SyncedDatabase};
 pub use query::{field, Filter, Geo, Near, Query, Sort};

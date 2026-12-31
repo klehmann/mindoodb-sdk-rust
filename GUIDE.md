@@ -73,9 +73,13 @@ the long one back.
 
 ## Now with a second person
 
-You need a [MindooDB server](https://github.com/klehmann/MindooDB). It passes on encrypted entries and cannot read them. Setting one up
-makes an identity file for its administrator, with a password. `publish` takes the content of that file as text, not its path. Keep both out of
-the apps that you give to others: whoever has them can put tenants on your server.
+You need a MindooDB server. It passes on encrypted entries and cannot read them. There are two ways to one:
+
+- **To test, take ours:** `https://demo-server1.mindoodb.com` is open for developers. Everybody may put a tenant on it, without an account. Use it
+  for test data only, which may be deleted.
+- **Your own:** [Install a MindooDB server](https://github.com/klehmann/mindoodb-rs/blob/main/README-server.md) tells how, on your computer or on the
+  internet. Setting one up makes an identity file for its administrator, with a password: [where it is and what it is
+  for](https://github.com/klehmann/mindoodb-rs/blob/main/README-server.md#put-a-tenant-on-the-server). `publish` takes the content of that file as text, not its path. Keep both out of the apps that you give to others: whoever has them can put tenants on your server.
 
 **1. Anna, who founded the tenant, puts it on the server and makes a link.** She sends it as she likes, or shows it as a QR code. This one
 is for everybody. With `person`, such as `Ben Miller/Acme`, a link is only for that person.
@@ -83,6 +87,12 @@ is for everybody. With `person`, such as `Ben Miller/Acme`, a link is only for t
 ```rust
 team.publish("https://db.example.com", Some((&identity_file, &identity_password)))?;
 let link = team.invite(None, 7, None)?;                                       // good for 7 days
+```
+
+On the demo server, `publish` needs only the address:
+
+```rust
+team.publish("https://demo-server1.mindoodb.com", None)?;
 ```
 
 `invite` returns the part of the link that belongs behind the `#`. Put the address of your app or website in front of it, for example
@@ -185,23 +195,22 @@ From then on, whatever only an administrator can do fails until the key is open.
 five minutes once the person has agreed on another device:
 
 ```rust
-if tablet.admin_key().state()?.access == AdminAccess::Locked {
-    tablet.admin_key().ask("Let Ben in")?;
-    tablet.sync(&[])?;
+// Waits while the other device does what follows, for at most ten minutes.
+if tablet.admin_key().ask_and_wait("Let Ben in", Duration::from_secs(600))?.access == AdminAccess::Open {
+    tablet.administration().add_to_group("Editors", &["Ben Miller/Acme"])?;
 }
 
 // On the phone, after a sync. Show the reason, and let the person decide:
 for request in phone.admin_key().requests()? {
     phone.admin_key().answer(&request, user_confirmed(&request.device, &request.reason))?;
 }
-phone.sync(&[])?;
-
-// On the tablet, after a sync:
-if tablet.admin_key().state()?.access == AdminAccess::Open {
-    tablet.administration().add_to_group("Editors", &["Ben Miller/Acme"])?;
-}
 ```
 
+- **The other device has to look for requests.** Let your app do that after each `sync`, and `sync` whenever
+  [the server has something new](#sync-and-how-far-it-is). While both apps are open, the answer is there within about a second after the person has agreed.
+- **`ask_and_wait` syncs by itself** and ends with `open`, with `refused` if the person said no, or with `asked` if nobody answered in time. A request
+  is good for ten minutes, and so long it waits, unless you name a shorter time. If the key is open or whole already, it returns at once. `ask` does not wait: then look at `state` after each `sync`.
+- `is_admin` stays true while the key is locked.
 - **Without the other device**, `admin_key.open` takes the code of the sheet. Alone it opens nothing: it needs a device of the person.
 - **A device that is added while the key is open** gets a part too. One that is added while it is locked gets none: open the key and call
   `share` again, with a new sheet. `admin_key.state` lists the `devices` with a part, so your app can remind the person.
@@ -221,7 +230,6 @@ if tablet.admin_key().state()?.access == AdminAccess::Open {
 4. Destroy the earlier sheet, and print a new one with `recovery.create_sheet` as well. The earlier recovery sheet is worthless from then on.
 
 It is still the same key: somebody who has the lost device, its password and an earlier sheet of `share`, or two lost devices, can open it.
-- `is_admin` stays true while the key is locked.
 
 ### When all devices are lost
 
@@ -420,6 +428,52 @@ If the connection breaks or the app is closed, nothing is lost: the next sync go
   listen when the tenant is on a server. `publish` also sends the documents that are there already.
 - **`refused`** in the result says how many changes the server did not take, because the person may not make them.
 
+### When something goes wrong
+
+Everything that fails has a text for people and a **kind** for your program: ask for the password again, wait, or say that there is no
+connection. Do not compare the text; it can change.
+
+```rust
+use mindoodb::ErrorKind;
+
+let (mut offline, mut wait) = (false, None);
+if let Err(e) = team.sync(&[]) {
+    match e.kind() {
+        ErrorKind::Network | ErrorKind::Server => offline = true, // try again later
+        ErrorKind::RateLimited => wait = e.retry_after(),         // if the server said how long
+        ErrorKind::NotMember | ErrorKind::Revoked => show_no_access(),
+        _ => eprintln!("{e}"),
+    }
+}
+```
+
+| Kind | What happened | What a program can do |
+|---|---|---|
+| `wrong_password` | It does not open this tenant, the administrator's key or the sheet. | Ask again. |
+| `no_server` | No server is set or named. | `publish` first, or go on without. |
+| `network` | The server or the other device cannot be reached, or the connection broke. | Try again later. |
+| `server` | The server failed or answered something unexpected. | Try again later. |
+| `rate_limited` | The server wants to be left alone for a while. | Wait, as long as it says. |
+| `access_denied` | The rules of the tenant do not allow it. | Say so. |
+| `not_member` | The server does not know this device, or not any more. | Treat it like `revoked`. |
+| `revoked` | An administrator took the access away. | Say so, and offer to delete the tenant here. |
+| `wiped` | An administrator had the tenant deleted from this device. | Go back to the start. |
+| `only_here` | Deleting would lose changes that are only on this device. | Sync first, or ask. |
+| `not_found`, `deleted` | There is no such document, or not any more. | Leave the page. |
+| `not_here_yet` | Something it needs has not been synced yet. | Sync, then try again. |
+| `too_large` | Too large for this device or for the server. | Say so. |
+| `update_needed` | A newer version of the app wrote the data. | Ask for an update. |
+| `damaged`, `storage` | A file is damaged, or cannot be read or written: the disk may be full. | Say so. |
+| `link_refused` | An invitation or a link is not good any more, or the PIN is wrong. | Ask for the PIN again, or for a new link. |
+| `recovery_refused` | Coming back does not work with what is there. | Show the text. |
+| `invalid` | The call is wrong, such as a query or a formula. | Correct your program. |
+| `bug` | A mistake in MindooDB. The text names the place. | Please report it. |
+| `other` | Anything else. | Show the text. |
+
+In code these names begin with a capital letter: `ErrorKind.WrongPassword`.
+- **There may be more kinds in later versions**, so always have a branch for the rest.
+- **A wrong PIN** of a guest's link says how many more may be wrong, and whether the link is locked now: `attempts_left`, `is_locked`.
+
 ### Without a server, from device to device
 
 Devices of a tenant can also sync with each other: in the same Wi-Fi without any internet, and over the internet by a direct
@@ -437,6 +491,34 @@ The rules of the tenant hold here too: a device only hands out what the other pe
 By default, name servers and relays of n0 help devices to find each other over the internet; they see which ones, but no content.
 With the reach `network` nothing leaves the network. The other device must have the app open: phones stop apps in the background.
 The firewall of the computer may ask whether the program may accept connections.
+
+### Messages that nobody keeps
+
+"Anna is typing", who looks at which document, where somebody's cursor is: this matters now and not in a minute. As a document it would stay
+in the history for good. So every database has a channel for it. The server passes a message on to whoever listens right now, encrypted like
+the documents, and no device keeps it.
+
+```rust
+let live = team.database("chat").live();
+live.send("typing", json!({ "room": "lobby" }))?;
+
+// As long as `listening` exists. The closure runs on a thread of its own.
+let listening = live.on_message(|message| {
+    if message.kind == "typing" {
+        println!("{} is typing in {}", message.from, message.data["room"]);
+    }
+})?;
+```
+
+- **`kind` is a word of yours**, up to 64 characters. `data` is anything that JSON can have, up to about 8000 bytes, or nothing.
+- **`from` can be trusted.** The device of the sender signs each message, and those that do not fit are left out.
+- **Only who is there gets it.** Nothing is sent again after the connection broke, and a message that is older than a minute is dropped. What must
+  arrive belongs in a document. If somebody just came, let the others say again what they need to know.
+- **It goes to all who use the database**, also to other devices of the same person, but not back to the app that sent it.
+- **Send seldom.** The server takes 40 messages in ten seconds from each device, and `send` fails after that, as it does without a connection. For "is typing"
+  every three seconds is enough: the others hide it when nothing came for five.
+- **It needs the server.** Devices that are connected directly do not pass on these messages.
+- **For some people only,** name [a key](#a-key-for-a-group-of-documents) by `with_key`. Whoever listens without it hears nothing of these messages.
 
 ## What else is in it
 
@@ -459,7 +541,9 @@ And in the sections below: [find words](#words), [find what means the same](#nea
 
 A database is there as soon as something is written to it. `update` sets the fields it names and leaves the others alone. Something inside
 of an object, a list or a text is better changed with [`edit`](#values-that-merge). `document` returns the fields themselves, while the rows
-of a query have an `id` and the `fields`.
+of a query have an `id` and the `fields`. `change_all` changes many documents in one go. It writes them in parts of up to 200, in the given
+order; if one fails, nothing of its part is written. It returns which documents it changed, and which it skipped because they are missing,
+deleted or not readable here. `undelete_all` brings many deleted documents back in the same way; there it skips what is not deleted.
 
 ```rust
 let notes = team.database("notes");
@@ -469,8 +553,10 @@ let note = notes.document::<Object>(&id)?;                              // None 
 println!("{:?}", note.and_then(|n| n.get("title").cloned()));
 
 notes.update(&id, &json!({ "done": true }))?;
+notes.change_all(&[(&id, json!({ "set": { "done": false } }))])?;        // many at once, much faster
 notes.delete(&id)?;
 notes.undelete(&id)?;                                                   // it was only marked as deleted
+notes.undelete_all(&[&id])?;                                            // many at once
 ```
 
 ### Which documents

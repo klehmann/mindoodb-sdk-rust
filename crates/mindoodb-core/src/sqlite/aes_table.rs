@@ -72,7 +72,7 @@ impl Aes {
     /// Whole blocks in place.
     pub fn encrypt(&self, iv: &[u8; 16], page: &mut [u8]) {
         let mut x = words(iv);
-        for block in page.chunks_exact_mut(16) {
+        for block in page.as_chunks_mut::<16>().0 {
             x = xor(xor(x, words(block)), self.0[0]);
             for key in &self.0[1..14] {
                 let [a, b, c, d] = x;
@@ -80,7 +80,7 @@ impl Aes {
             }
             let [a, b, c, d] = x;
             x = xor([substitute(a, b, c, d), substitute(b, c, d, a), substitute(c, d, a, b), substitute(d, a, b, c)], self.0[14]);
-            for (to, word) in block.chunks_exact_mut(4).zip(x) {
+            for (to, word) in block.as_chunks_mut::<4>().0.iter_mut().zip(x) {
                 to.copy_from_slice(&word.to_be_bytes());
             }
         }

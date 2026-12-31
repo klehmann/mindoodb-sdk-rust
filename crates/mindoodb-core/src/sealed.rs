@@ -227,10 +227,10 @@ fn open_block(b: &Block, print: &str, unwrap: impl Fn(&[u8]) -> Result<Vec<u8>>)
             let Ok((key, packed)) = open() else { continue };
             let n = (packed.len() / 32) as u64;
             let top = b.epoch.max(n);
-            let keys = packed.chunks_exact(32).zip(0..).map(|(k, i)| (top - i, k.to_vec())).collect();
+            let keys = packed.as_chunks::<32>().0.iter().zip(0..).map(|(k, i)| (top - i, k.to_vec())).collect();
             // Damage there does not cost the versions.
             let extra = b.extra.as_ref().filter(|_| is_main).and_then(|e| unpack(&key, e).ok()).unwrap_or_default();
-            let extra = extra.chunks_exact(36).map(|c| (u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64, c[4..].to_vec()));
+            let extra = extra.as_chunks::<36>().0.iter().map(|c| (u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64, c[4..].to_vec()));
             return Some(Opened { keys, extra: extra.collect() });
         }
     }

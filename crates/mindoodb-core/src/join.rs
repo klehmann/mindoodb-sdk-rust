@@ -7,7 +7,8 @@ use crate::keys::{KeyBag, WrappingKey, DEFAULT_KEY, PUBLIC_INFOS_KEY};
 use crate::people::Device;
 use crate::personal::PersonalRights;
 use crate::store::Location;
-use crate::transfer::RateLimited;
+use crate::sync::Failed;
+use crate::transfer::{RateLimited, SignInRefused};
 use crate::transport::Transport;
 use crate::trust::norm;
 use crate::user::{PrivateUserId, PublicUserId};
@@ -206,7 +207,8 @@ pub fn discover(server: &str, who: &Identity) -> Result<Vec<Delivery>> {
         let text = String::from_utf8_lossy(&a.body);
         let why = || format!("Device discovery failed (HTTP {}): {}", a.status, text.chars().take(500).collect::<String>());
         ensure!(a.status != 429, RateLimited { message: why(), wait: a.wait() });
-        ensure!((200..300).contains(&a.status), why());
+        ensure!(![401, 403].contains(&a.status), SignInRefused(why()));
+        ensure!((200..300).contains(&a.status), Failed { status: a.status, message: why() });
         Ok(serde_json::from_slice(&a.body)?)
     };
     let r = post("challenge", json!({ "signingPublicKey": who.signing_public_pem }))?;

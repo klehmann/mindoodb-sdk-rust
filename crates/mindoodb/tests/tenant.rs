@@ -214,12 +214,39 @@ fn another_password_and_storage() -> Result<()> {
     Tenant::choose_storage(&at, Storage::Files)?;
     let team = Tenant::create(&at, "Our team", "anna/team", "old")?;
     let id = team.database("notes").create(&json!({ "title": "Milk" }))?;
-    assert!(team.change_password("wrong", "new").is_err());
+    assert_eq!(team.change_password("wrong", "new").unwrap_err().kind(), ErrorKind::WrongPassword);
     team.change_password("old", "new")?;
     drop(team);
-    assert!(Tenant::open(&at, "old").is_err());
+    assert_eq!(Tenant::open(&at, "old").err().unwrap().kind(), ErrorKind::WrongPassword);
     assert_eq!(title(&Tenant::open(&at, "new")?.database("notes").document::<Object>(&id)?.unwrap()), "Milk");
     assert!(Tenant::ask_to_join(dir.at("u"), "nonsense", "x", "y", "z").is_err());
+    Ok(())
+}
+
+/// Each comes from where it happens, not from a list.
+#[test]
+fn kinds_of_errors() -> Result<()> {
+    let dir = Dir::new();
+    let at = dir.at("t");
+    let team = Tenant::create(&at, "Our team", "anna/team", "secret")?;
+    let notes = team.database("notes");
+    let kind = |r: Result<()>| r.unwrap_err().kind();
+    assert_eq!(kind(team.sync(&[]).map(drop)), ErrorKind::NoServer);
+    // Nobody listens there.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    assert_eq!(kind(team.publish(&format!("http://127.0.0.1:{port}"), None)), ErrorKind::Network);
+    assert_eq!(kind(notes.aggregate(&json!({ "totals": { "n": { "op": "nonsense" } } })).map(drop)), ErrorKind::Invalid);
+
+    let id = notes.create(&json!({ "title": "Milk" }))?;
+    notes.delete(&id)?;
+    let change = |id: &str| notes.update(id, &json!({ "title": "Tea" })).map(drop);
+    assert_eq!((kind(change(&id)), kind(change("nothing"))), (ErrorKind::Deleted, ErrorKind::NotFound));
+    drop((notes, team));
+
+    // The password is right, but the bag with the keys is not.
+    std::fs::write(at.join("keys.bag"), [7; 100])?;
+    assert_ne!(Tenant::open(&at, "secret").err().unwrap().kind(), ErrorKind::WrongPassword);
+    assert_eq!(Tenant::open(&at, "wrong").err().unwrap().kind(), ErrorKind::WrongPassword);
     Ok(())
 }
 
@@ -659,6 +686,21 @@ fn all_ways_into_a_tenant() -> Result<()> {
     let has = |team: &Tenant| team.database("notes").document::<Object>(&secret).unwrap().is_some();
     assert_eq!((has(&anna), has(&ben), has(&cleo)), (true, true, false));
 
+    // What nobody keeps. Whoever does not listen yet hears nothing, so it is said until somebody does.
+    let live = anna.database("notes").live();
+    let (tell, heard) = std::sync::mpsc::channel();
+    let listening = ben.database("notes").live().on_message(move |m| _ = tell.send(m))?;
+    let typing = loop {
+        live.send("typing", json!({ "room": "lobby" }))?;
+        if let Ok(m) = heard.recv_timeout(Duration::from_millis(300)) {
+            break m;
+        }
+    };
+    assert_eq!((typing.from.as_str(), typing.kind.as_str(), &typing.data), ("cn=Anna Smith/o=Acme", "typing", &json!({ "room": "lobby" })));
+    assert!((typing.date.0 - mindoodb::Timestamp::now().0).abs() < 60_000);
+    drop(listening);
+    assert!(live.send("", ()).is_err());
+
     // The administrator's key in parts.
     let access = |team: &Tenant| team.admin_key().state().unwrap().access;
     assert_eq!(access(&anna), AdminAccess::Whole);
@@ -678,6 +720,20 @@ fn all_ways_into_a_tenant() -> Result<()> {
     anna.admin_key().answer(&asked[0], true)?;
     tablet.sync(&[])?;
     assert_eq!(access(&tablet), AdminAccess::Open);
+    tablet.admin_key().lock();
+    assert_eq!(tablet.admin_key().ask_and_wait("Nobody looks", Duration::from_millis(200))?.access, AdminAccess::Asked);
+    let answer = std::thread::spawn({
+        let tablet = tablet.clone();
+        move || tablet.admin_key().ask_and_wait("Once more", Duration::from_secs(60))
+    });
+    loop {
+        anna.sync(&[])?;
+        if let Some(r) = anna.admin_key().requests()?.iter().find(|r| r.reason == "Once more") {
+            anna.admin_key().answer(r, false)?;
+            break;
+        }
+    }
+    assert_eq!(answer.join().unwrap()?.access, AdminAccess::Refused);
     anna.admin_key().open(&sheet.code)?;
     assert_eq!(access(&anna), AdminAccess::Open);
 
@@ -741,7 +797,7 @@ fn all_ways_into_a_tenant() -> Result<()> {
     ben.remove_own_device(&ben.own_devices()?[0])?;
     ben.sync(&[])?;
     assert!(ben.own_devices()?.is_empty());
-    assert!(second.sync(&["notes"]).is_err());
+    assert_eq!(second.sync(&["notes"]).unwrap_err().kind(), ErrorKind::NotMember);
     Ok(())
 }
 

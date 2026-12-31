@@ -1,5 +1,9 @@
 //! The cryptography of SQLCipher (AES-256-CBC, HMAC, PBKDF2) with the crates this program
 //! has anyway, instead of OpenSSL or CommonCrypto. The files are the same.
+//!
+//! SQLCipher calls these functions with pointers of its own. All of them rely on what its header promises for a provider:
+//! each pointer is good for as many bytes as the length next to it says (an IV for 16, the result of the HMAC for 64),
+//! nobody else changes the bytes meanwhile, and a result does not overlap what it is made of. Only `cipher` may work in place.
 use aes::cipher::{block_padding::NoPadding, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use hmac::{Hmac, KeyInit, Mac};
 use std::ffi::{c_char, c_int, c_uchar, c_void};
@@ -44,8 +48,9 @@ pub(super) struct Provider {
 /// `p` is a provider to fill in.
 #[no_mangle]
 pub(super) unsafe extern "C" fn mindoodb_cipher_setup(p: *mut Provider) -> c_int {
-    let next = (*p).next;
-    p.write(Provider {
+    // SAFETY: SQLCipher allocated it, and all bytes of it are zero before this.
+    let next = unsafe { (*p).next };
+    let provider = Provider {
         init: None,
         shutdown: None,
         provider_name,
@@ -64,7 +69,9 @@ pub(super) unsafe extern "C" fn mindoodb_cipher_setup(p: *mut Provider) -> c_int
         fips_status: zero,
         provider_version,
         next,
-    });
+    };
+    // SAFETY: as above. Nothing in it needs to be dropped.
+    unsafe { p.write(provider) };
     OK
 }
 unsafe extern "C" fn provider_name(_: *mut c_void) -> *const c_char {
@@ -92,7 +99,12 @@ unsafe extern "C" fn add_random(_: *mut c_void, _: *const c_void, _: c_int) -> c
     OK
 }
 unsafe extern "C" fn random(_: *mut c_void, to: *mut c_void, n: c_int) -> c_int {
-    if getrandom::fill(from_raw_parts_mut(to.cast(), n as usize)).is_ok() {
+    if to.is_null() || n < 0 {
+        return ERROR;
+    }
+    // SAFETY: `to` has `n` bytes, which are only written.
+    let to = unsafe { from_raw_parts_mut(to.cast::<u8>(), n as usize) };
+    if getrandom::fill(to).is_ok() {
         OK
     } else {
         ERROR
@@ -106,11 +118,14 @@ unsafe extern "C" fn hmac_size(_: *mut c_void, algorithm: c_int) -> c_int {
         0
     }
 }
+/// # Safety
+/// `p` is null or has `n` bytes that nobody changes as long as the slice is used.
 unsafe fn bytes<'a>(p: *const c_uchar, n: c_int) -> &'a [u8] {
     if p.is_null() || n <= 0 {
         &[]
     } else {
-        from_raw_parts(p, n as usize)
+        // SAFETY: not null and longer than nothing; the rest is promised by the caller.
+        unsafe { from_raw_parts(p, n as usize) }
     }
 }
 unsafe extern "C" fn hmac(
@@ -127,10 +142,14 @@ unsafe extern "C" fn hmac(
     if algorithm != 2 || a.is_null() {
         return ERROR;
     }
-    let Ok(mut m) = Hmac::<sha2::Sha512>::new_from_slice(bytes(key, key_n)) else { return ERROR };
-    m.update(bytes(a, a_n));
-    m.update(bytes(b, b_n));
-    from_raw_parts_mut(to, 64).copy_from_slice(&m.finalize().into_bytes());
+    // SAFETY: each pointer comes with its length.
+    let (key, a, b) = unsafe { (bytes(key, key_n), bytes(a, a_n), bytes(b, b_n)) };
+    let Ok(mut m) = Hmac::<sha2::Sha512>::new_from_slice(key) else { return ERROR };
+    m.update(a);
+    m.update(b);
+    let done = m.finalize().into_bytes();
+    // SAFETY: `to` has the 64 bytes that `hmac_size` names, and the slices above are not used any more.
+    unsafe { to.copy_from_nonoverlapping(done.as_ptr(), 64) };
     OK
 }
 unsafe extern "C" fn kdf(
@@ -147,7 +166,9 @@ unsafe extern "C" fn kdf(
     if algorithm != 2 || rounds < 1 || n < 1 {
         return ERROR;
     }
-    pbkdf2::pbkdf2_hmac::<sha2::Sha512>(bytes(pass, pass_n), bytes(salt, salt_n), rounds as u32, from_raw_parts_mut(to, n as usize));
+    // SAFETY: each pointer comes with its length, `n` is at least 1, and the key does not overlap what it is made of.
+    let (pass, salt, to) = unsafe { (bytes(pass, pass_n), bytes(salt, salt_n), from_raw_parts_mut(to, n as usize)) };
+    pbkdf2::pbkdf2_hmac::<sha2::Sha512>(pass, salt, rounds as u32, to);
     OK
 }
 /// In and out are the same page or do not overlap.
@@ -164,8 +185,10 @@ unsafe extern "C" fn cipher(
     if n < 0 || n % 16 != 0 {
         return ERROR;
     }
-    std::ptr::copy(from, to, n as usize);
-    let (page, key, iv) = (from_raw_parts_mut(to, n as usize), bytes(key, key_n), bytes(iv, 16));
+    // SAFETY: both have `n` bytes, and `copy` allows that they are the same.
+    unsafe { std::ptr::copy(from, to, n as usize) };
+    // SAFETY: `from` is not used any more. The key is in SQLCipher's context and the IV behind the page, so neither overlaps it.
+    let (page, key, iv) = unsafe { (from_raw_parts_mut(to, n as usize), bytes(key, key_n), bytes(iv, 16)) };
     #[cfg(target_family = "wasm")]
     if encrypt != 0 {
         let (Ok(key), Ok(iv)) = (key.try_into(), iv.try_into()) else { return ERROR };

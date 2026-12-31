@@ -4,7 +4,7 @@
 use super::{App, Other, SyncProgress, SyncRun, Synced};
 use crate::lock::Mutex;
 use crate::rights::USER_DIRECTORY_DB;
-use crate::rpc::{answer_for_store, listen, reply_to, Call, Endpoint, Handler, Line, Listening, Refused, Reply, STORE_METHODS};
+use crate::rpc::{answer_with, listen, reply_to, Call, Endpoint, Handler, Line, Listening, Refused, Reply, STORE_METHODS};
 use crate::tenant::Kind;
 use crate::trust::{DIRECTORY_DB, HEAD};
 use anyhow::{bail, ensure, Context, Result};
@@ -171,11 +171,11 @@ impl App {
             bail!(no(format!("database \"{}\": {why}", db.id)));
         }
         let methods: Vec<&str> = STORE_METHODS.into_iter().filter(|m| *m != "applyWitnessReceipts").collect();
-        let store = db.peer(kind)?;
+        let (store, seen) = (db.peer(kind)?, t.visible_to(&key, &db.id, kind)?);
         if !c.method.ends_with("putEntries") {
-            return answer_for_store(c, &db.id, &store, &*store, &methods);
+            return answer_with(c, &db.id, (&store, &seen), &*store, &methods);
         }
-        let out = db.take_from_device(kind, |to| answer_for_store(c, &db.id, &store, to, &methods))?;
+        let out = db.take_from_device(kind, |to| answer_with(c, &db.id, (&store, &seen), to, &methods))?;
         if is_base {
             // The next `sync` does it, if one is running now.
             self.unsettled.store(true, Ordering::Relaxed);

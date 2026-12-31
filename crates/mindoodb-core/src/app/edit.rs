@@ -1,11 +1,13 @@
 //! Changes inside of documents: single values, counters, lists and texts.
 use super::directory::Writing;
 use super::App;
+use crate::db::{Changed, Db};
 use crate::edit::{
     self, DocumentUpdate, Draft, IncrementAt, JsonPatch, ListDelete, ListInsert, MarkAt, Path, RichSpan, RichTextPatch, Seg, SetAt,
     TextSpliceAt, UnsetAt,
 };
 use crate::files::{Extraction, ExtractionStatus};
+use crate::Identity;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -149,6 +151,14 @@ struct Whole {
     steps: Vec<Step>,
     #[serde(default)]
     files: Vec<FileStep>,
+}
+
+/// Steps for many documents, by id. Every document is one change.
+pub(super) fn change_by_steps(db: &Db, who: &Identity, changes: Value) -> Result<Changed> {
+    let changes: Vec<(String, Vec<Step>)> = serde_json::from_value(changes).context("the steps are not valid")?;
+    let (ids, mut steps): (Vec<String>, Vec<Vec<Step>>) = changes.into_iter().unzip();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    db.change_all_with(who, &ids, usize::MAX, |i, d| std::mem::take(&mut steps[i]).into_iter().try_for_each(|s| s.run(d)))
 }
 
 impl App {

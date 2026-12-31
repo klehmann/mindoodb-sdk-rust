@@ -95,7 +95,9 @@ impl Certificate {
 
 /// All certificates in the store of `userdirectory`, also withdrawn ones.
 pub(crate) fn load(store: &Store, keys: &KeyRing) -> Result<Vec<Certificate>> {
-    let read = |w: Written| Some(Certificate { issued_at: w.at, withdrawn_at: w.withdrawn_at, written_by: w.by, ..Certificate::read(&w.doc, &w.value)? });
+    let read = |w: Written| {
+        Some(Certificate { issued_at: w.at, withdrawn_at: w.withdrawn_at, written_by: w.by, ..Certificate::read(&w.doc, &w.value)? })
+    };
     Ok(read_all(store, keys, PREFIX)?.into_iter().filter_map(read).collect())
 }
 

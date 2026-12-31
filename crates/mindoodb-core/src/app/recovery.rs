@@ -1,6 +1,7 @@
 //! Ways back for somebody who has lost all devices: two of the people they trust, or a sheet of paper. See
 //! `crate::recovery`. The administrator's key is another matter, see `admin_key`.
 use super::{read, App, Waiting, REQUEST};
+use crate::error::NoServer;
 use crate::recovery::{Options, Sheet, Status};
 use crate::rescue::{lock_text, package_password, unlock_text, HelperPackage, Problem, Recovery, RecoveryError};
 use anyhow::{ensure, Context, Result};
@@ -52,7 +53,7 @@ impl App {
     /// From now on any two of these people together can bring the person at this device back, and could also act
     /// as them. Replaces an earlier choice.
     pub fn set_recovery_contacts(&self, names: &[&str]) -> Result<()> {
-        ensure!(self.server().is_some(), "no server is set");
+        ensure!(self.server().is_some(), NoServer::SET);
         self.sync_recovery()?;
         let names = names.iter().map(|n| self.known(n)).collect::<Result<Vec<_>>>()?;
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -94,7 +95,7 @@ impl App {
     /// worthless then.
     pub fn create_recovery_sheet(&self, password: &str) -> Result<String> {
         ensure!(password.trim().chars().count() >= 8, "the password of the sheet needs at least 8 characters");
-        let server = Some(self.server().context("no server is set")?);
+        let server = Some(self.server().ok_or(NoServer::SET)?);
         self.sync_recovery()?;
         self.may_add_devices()?;
         let (sheet, _) = self.tenant.create_paper_rescue(&Options { without_admin: true, ..Default::default() })?;
@@ -119,7 +120,7 @@ impl App {
     /// has to add the device first, who needs `waiting_request`: then the same again later.
     pub fn recover(dir: &Path, password: &str, device: &str, help: &[Help], server: Option<&str>) -> Result<Option<Self>> {
         let r = open_help(help)?;
-        let server = server.or(r.server_url.as_deref()).context("the address of the server is missing")?.trim_end_matches('/').to_string();
+        let server = server.or(r.server_url.as_deref()).ok_or(NoServer::NAMED)?.trim_end_matches('/').to_string();
         let at = dir.join(REQUEST);
         if !crate::disk::exists(&at) {
             Self::request_to_join(dir, &r.username, password, device)?;

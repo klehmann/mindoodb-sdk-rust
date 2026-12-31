@@ -8,6 +8,7 @@
 use crate::certificates::Certificate;
 use crate::crypto::{b64, fingerprint, open_sealed_with, random, seal_for, unb64};
 use crate::db::NewDoc;
+use crate::error::{self, ErrorKind};
 use crate::join::{discover, Delivery, JoinRequest, Welcome};
 use crate::keys::{KeyBag, DEFAULT_KEY};
 use crate::people::Device;
@@ -16,7 +17,7 @@ use crate::rescue::{whole, HelperPackage, Problem, Recovery, RecoveryError, Resc
 use crate::rights::USER_DIRECTORY_DB;
 use crate::store::Location;
 use crate::sync::HttpClient;
-use crate::transfer::{RateLimited, SignInRefused};
+use crate::transfer::SignInRefused;
 use crate::trust::{norm, DIRECTORY_DB, HEAD};
 use crate::user::PrivateUserId;
 use crate::{clock, shamir, Tenant};
@@ -648,7 +649,7 @@ impl Recovery {
         let user = self.device.user(&self.username, &password)?;
         let refused = |e: anyhow::Error| {
             // It may well accept it, a little later.
-            if e.is::<RateLimited>() {
+            if matches!(error::kind(&e), ErrorKind::RateLimited | ErrorKind::Network | ErrorKind::Server) {
                 return e;
             }
             let text = format!("The server does not accept the rescue device ({e:#}). It may have been replaced by a newer setup.");

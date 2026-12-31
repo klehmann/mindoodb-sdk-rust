@@ -82,6 +82,12 @@ enum Ask {
         since: Option<String>,
         limit: usize,
     },
+    SendLive {
+        kind: String,
+        #[serde(default)]
+        data: Value,
+        key: Option<String>,
+    },
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,6 +159,10 @@ impl App {
                     json!({ "field": named(&c.path), "path": c.path, "at": c.entry.created_at, "values": values })
                 };
                 found.iter().filter(|c| c.open).map(one).collect()
+            }
+            Ask::SendLive { kind, data, key } => {
+                self.send_live(name, &kind, data, key.as_deref())?;
+                Value::Null
             }
             Ask::UnreadFiles { after, limit } => return self.unread_files(name, &after, limit),
             Ask::TakeFileText { file, text } => {

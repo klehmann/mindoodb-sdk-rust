@@ -68,7 +68,7 @@ impl ReceiptValidator {
         let (at, by) = match (m.received_at, &m.received_by_public_key, &m.received_date_signature) {
             (None, None, None) => return Receipt::Absent,
             (Some(at), Some(by), Some(_)) => (at, by),
-            // TypeScript up to 0.5.2 treats this as absent, see README "Trust".
+            // TypeScript up to 0.5.2 treats this as absent, see "Trust" in crates/core/README.md.
             _ => return invalid("incomplete witness receipt"),
         };
         if let Some(other) = m.receipt_scheme().filter(|s| *s != SCHEME) {

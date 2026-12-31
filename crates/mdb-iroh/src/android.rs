@@ -13,6 +13,7 @@ pub(crate) fn prepare() {
         let prepared = java().and_then(|vm| {
             let app = with(&vm, |env| application(env).and_then(|app| env.new_global_ref(app)))?;
             // It panics if somebody did it before, which is as good.
+            // SAFETY: the machine lives as long as the process, and so does the reference, which is never given back.
             _ = std::panic::catch_unwind(|| unsafe {
                 iroh::dns::install_android_jni_context(vm.get_java_vm_pointer().cast(), app.as_obj().as_raw().cast())
             });
@@ -68,6 +69,7 @@ fn java() -> Result<JavaVM> {
     type Created = unsafe extern "C" fn(*mut *mut jni::sys::JavaVM, i32, *mut i32) -> i32;
     // Public since Android 12. Before, some devices have it in the second one.
     for library in [c"libnativehelper.so", c"libart.so"] {
+        // SAFETY: both names end with a zero. The library is never closed, so what is found in it stays.
         let found = unsafe {
             let library = libc::dlopen((library as &CStr).as_ptr(), libc::RTLD_NOW);
             if library.is_null() {
@@ -79,9 +81,12 @@ fn java() -> Result<JavaVM> {
         if found.is_null() {
             continue;
         }
+        // SAFETY: not null, and `jni.h` declares the function of this name with this type.
         let f = unsafe { std::mem::transmute::<*mut c_void, Created>(found) };
         let (mut vm, mut n) = (std::ptr::null_mut(), 0);
+        // SAFETY: there is room for one machine, as the second argument says.
         if unsafe { f(&mut vm, 1, &mut n) } == 0 && n > 0 {
+            // SAFETY: it was just written there, for `n` says so. Android has only one, until the process ends.
             return Ok(unsafe { JavaVM::from_raw(vm) }?);
         }
     }

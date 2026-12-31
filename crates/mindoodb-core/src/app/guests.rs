@@ -5,6 +5,7 @@ use crate::clock;
 use crate::copy::CopyOptions;
 use crate::crypto::{b64, unb64};
 use crate::db::NewDoc;
+use crate::error::NoServer;
 use crate::files::NewFile;
 use crate::guest::{At, Deposit, DepositContent, GuestRefused, GuestSession};
 use crate::guest_link::{GuestLink as Link, LinkDeposit, LinkMode, LinkRead};
@@ -136,7 +137,7 @@ impl App {
     }
     /// For a guest, who can use it at once: this syncs.
     pub fn create_guest_link(&self, new: &NewGuestLink) -> Result<NewLink> {
-        let server = self.server().context("no server is set")?;
+        let server = self.server().ok_or(NoServer::SET)?;
         ensure!(self.guest_access()?.is_some(), "links for guests are switched off in this tenant");
         let until = clock::now() + i64::from(new.days.max(1)) * DAY;
         let limit = Some(i64::from(new.limit.unwrap_or(1).max(1)));
@@ -212,7 +213,7 @@ impl App {
     }
     /// Asks the server. None if it does not know the link.
     pub fn guest_link_use(&self, id: &str) -> Result<Option<GuestLinkUse>> {
-        let server = self.server().context("no server is set")?;
+        let server = self.server().ok_or(NoServer::SET)?;
         let at = HttpClient::connect(&server, self.tenant.id(), USER_DIRECTORY_DB, &self.tenant.who);
         let number = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
         let read = |v: Value| GuestLinkUse {

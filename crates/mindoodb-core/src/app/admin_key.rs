@@ -4,6 +4,7 @@
 use super::{read, Account, App, ACCOUNT};
 use crate::admin_parts::{self, Answer, Asked, Request, Shared};
 use crate::crypto::fingerprint;
+use crate::error::NoServer;
 use crate::lock::Mutex;
 use crate::people::Device;
 use crate::trust::norm;
@@ -15,6 +16,10 @@ use std::sync::Arc;
 
 /// So long it stays open.
 const OPEN_MS: i64 = 5 * 60_000;
+
+/// Not every server tells what is new, and another device may bring the answer.
+#[cfg(not(target_family = "wasm"))]
+const ANSWER_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) enum AdminState {
     /// Nobody, or a device with a part.
@@ -135,7 +140,7 @@ impl App {
         let chosen = devices;
         ensure!(!self.is_guest, "the app keeps the keys of this tenant");
         let who = self.need_founder()?;
-        ensure!(self.server().is_some(), "no server is set");
+        ensure!(self.server().is_some(), NoServer::SET);
         self.sync(&[])?;
         let rescue: Vec<String> = self.tenant.rescue_signing_keys()?.into_iter().map(|(_, k)| norm(&k)).collect();
         let mut devices = self.tenant.devices_with_user_key()?;
@@ -238,6 +243,44 @@ impl App {
         }
         self.sync_if_possible()
     }
+    /// The same for somebody who waits with `fetch_admin_answer`: the request may reach the others later, or directly.
+    pub fn ask_for_admin_key_soon(&self, reason: &str) -> Result<()> {
+        self.ask_for_admin_key(reason).or_else(|e| if self.is_asking() { Ok(()) } else { Err(e) })
+    }
+    fn is_asking(&self) -> bool {
+        matches!(&*self.admin.lock().unwrap(), AdminState::Asked(_))
+    }
+    /// `admin_key` after a look at the server, as long as nobody has answered. Without a connection it stays as it was.
+    pub fn fetch_admin_answer(&self) -> Result<AdminKey> {
+        self.take_admin_answer()?;
+        if self.is_asking() {
+            // What is not there yet may come with the next look.
+            _ = self.sync_if_possible();
+        }
+        self.admin_key()
+    }
+    /// Asks and waits, for at most so long. Then `access` is still `Asked`, and an answer can come later.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn ask_for_admin_key_and_wait(&self, reason: &str, time: std::time::Duration) -> Result<AdminKey> {
+        use std::{sync::mpsc, time::Instant};
+        // Longer than any request is good for, and what an `Instant` can take.
+        let end = Instant::now() + time.min(std::time::Duration::from_secs(24 * 3600));
+        self.ask_for_admin_key_soon(reason)?;
+        let (tell, news) = mpsc::channel();
+        // Without a server the answer comes directly from the other device.
+        let _following = self.follow_server(move || _ = tell.send(())).ok();
+        loop {
+            let key = self.fetch_admin_answer()?;
+            let left = end.saturating_duration_since(Instant::now());
+            if key.access != AdminAccess::Asked || left.is_zero() {
+                return Ok(key);
+            }
+            if news.recv_timeout(left.min(ANSWER_CHECK)) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                std::thread::sleep(left.min(ANSWER_CHECK));
+            }
+            while news.try_recv().is_ok() {}
+        }
+    }
     pub(super) fn take_admin_answer(&self) -> Result<()> {
         let asked = match &*self.admin.lock().unwrap() {
             AdminState::Asked(asked) => asked.clone(),
@@ -266,7 +309,7 @@ impl App {
         let shared = self.shared_admin()?.context("the key was shared anew")?;
         let mine = self.tenant.my_admin_part(&shared)?.context("this device has no part of the administrator's key")?;
         let secret = admin_parts::combine(&[mine, part])?;
-        let who = Arc::new(shared.admin.unlock(&secret)?);
+        let who = Arc::new(shared.admin.unlock(&secret).ok().context("the parts do not open the key")?);
         Ok(AdminState::Open { who, until: clock::now() + OPEN_MS, secret })
     }
     /// The same with the code of the sheet, also on a device without a part.

@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 #[cfg(any(test, target_family = "wasm"))]
 mod aes_table;
-#[allow(unsafe_op_in_unsafe_fn)]
 mod cipher;
 mod kept;
 

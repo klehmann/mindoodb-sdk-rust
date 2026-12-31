@@ -12,7 +12,7 @@ pub use mindoodb_core::store::Storage;
 
 /// The server's news are told as long as this exists.
 #[must_use = "nothing is told any more once this is dropped"]
-pub struct ServerSubscription(#[allow(dead_code)] live::Subscription);
+pub struct ServerSubscription(#[allow(dead_code)] pub(crate) live::Subscription);
 
 /// A tenant on this device: the databases that some people share, with the keys of one of them. Everything is in one
 /// directory, which only one object may have open at a time: clone this one.

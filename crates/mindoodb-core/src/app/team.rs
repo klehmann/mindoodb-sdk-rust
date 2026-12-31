@@ -1,6 +1,7 @@
 //! Others in the tenant: putting it on a server, inviting people and letting them in, and
 //! hearing of their changes.
 use super::App;
+use crate::error::NoServer;
 use crate::invitations::{LinkKind, NewInvitation, NewRow};
 use crate::join::Approval;
 use crate::join_inbox::{verification_code, Admit, Decision, Match, Received};
@@ -32,7 +33,7 @@ pub struct JoinRequest {
 
 impl App {
     fn as_admin(&self) -> Result<(Arc<Identity>, String)> {
-        Ok((self.need_admin()?, self.server().context("no server is set")?))
+        Ok((self.need_admin()?, self.server().ok_or(NoServer::SET)?))
     }
     /// Puts the tenant on a server, which `sync` uses from now on. `user` is the identity file of
     /// somebody who may create tenants there, with its password. None if anybody may.
@@ -132,7 +133,7 @@ impl App {
     /// a thread of its own. Then it is time for `sync`. Ends with the subscription.
     #[cfg(not(target_family = "wasm"))]
     pub fn follow_server(&self, mut f: impl FnMut() + Send + 'static) -> Result<Subscription> {
-        let server = self.server().context("no server is set")?;
+        let server = self.server().ok_or(NoServer::SET)?;
         let client = HttpClient::connect(&server, self.tenant.id(), DIRECTORY_DB, &self.tenant.who);
         Ok(client.subscribe(&Listen::default(), move |n| {
             if matches!(n, News::Connected | News::Change(_)) {
@@ -144,7 +145,7 @@ impl App {
     /// program that listens in its own way. `refused` is a token the server did not take. None if it
     /// cannot tell.
     pub fn news_address(&self, refused: Option<&str>) -> Result<Option<(String, String)>> {
-        let server = self.server().context("no server is set")?;
+        let server = self.server().ok_or(NoServer::SET)?;
         HttpClient::connect(&server, self.tenant.id(), DIRECTORY_DB, &self.tenant.who).news_address(refused)
     }
 }

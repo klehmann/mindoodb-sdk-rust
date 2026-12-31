@@ -139,7 +139,8 @@ pub enum Answer {
     Refused,
 }
 fn opens(secret: &str, admin: &PrivateUserId) -> Result<()> {
-    admin.unlock(secret).context("the secret does not open the administrator's identity").map(|_| ())
+    // No password that somebody typed in.
+    admin.unlock(secret).ok().context("the secret does not open the administrator's identity").map(|_| ())
 }
 
 impl Tenant {

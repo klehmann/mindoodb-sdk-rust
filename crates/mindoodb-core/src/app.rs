@@ -14,6 +14,7 @@ mod edit;
 mod files;
 mod guests;
 mod host;
+mod live;
 mod local;
 mod named_keys;
 mod others;
@@ -41,6 +42,7 @@ pub use walk::Walk;
 
 use crate::crypto::Identity;
 use crate::db::NewDoc;
+use crate::error::{NoServer, WrongPassword};
 use crate::invitations::InvitationLink;
 use crate::join::{discover, JoinResponse, NewTenant};
 use crate::join_inbox::{verification_code, Admit, Admitted};
@@ -65,10 +67,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use admin_key::AdminState;
 pub use admin_key::{AdminAccess, AdminKey, AdminKeySheet};
+pub use live::LiveMessage;
 pub use recovery::{Help, RecoveryContacts, RecoveryProtection};
 
 const ACCOUNT: &str = "account.json";
@@ -219,6 +222,8 @@ pub struct App {
     unsettled: AtomicBool,
     /// The directory whose orders to erase something were done.
     erased: AtomicU64,
+    /// See `live_stream`.
+    stream: OnceLock<String>,
     direct: Mutex<Option<Arc<direct::Direct>>>,
     known: Mutex<direct::Known>,
 }
@@ -274,7 +279,11 @@ impl App {
         let account: Account = read(&dir.join(ACCOUNT))?.with_context(|| format!("there is no tenant in {}", dir.display()))?;
         let user = &account.user;
         let wrapping = WrappingKey::derive(&user.user_encryption_key_pair.private_key, password)?;
-        let keys = Self::load_keys(dir, &wrapping)?;
+        let keys = Self::load_keys(dir, &wrapping).map_err(|e| match user.unlock(password) {
+            // The same as for the keys of the person, which this password does not open either.
+            Err(why) if why.root_cause().is::<WrongPassword>() => WrongPassword::HERE.into(),
+            _ => e,
+        })?;
         let tenant = Tenant::open(&account.tenant, &account.admin_key, user, password, keys, Self::location(dir)?)?;
         let admin = AdminState::of(&account, password)?;
         let saved = Mutex::new(tenant.keys().cursor());
@@ -289,6 +298,7 @@ impl App {
             stop: AtomicBool::default(),
             unsettled: AtomicBool::default(),
             erased: AtomicU64::new(u64::MAX),
+            stream: OnceLock::new(),
             direct: Mutex::default(),
             known: Mutex::default(),
         })
@@ -350,7 +360,7 @@ impl App {
                 (w.server, w.tenant) = (Some(answer.server_url.context("the answer does not name a server")?), Some(answer.tenant_id));
             }
         }
-        let server = w.server.clone().context("the address of the server is missing")?;
+        let server = w.server.clone().ok_or(NoServer::NAMED)?;
         // Servers answer an address only a few times in a minute.
         let mut found = match discover(&server, &w.user.unlock(password)?) {
             Err(e) if e.is::<RateLimited>() => {
@@ -397,6 +407,7 @@ impl App {
             stop: AtomicBool::default(),
             unsettled: AtomicBool::default(),
             erased: AtomicU64::new(u64::MAX),
+            stream: OnceLock::new(),
             direct: Mutex::default(),
             known: Mutex::default(),
         };
@@ -629,7 +640,7 @@ impl App {
         self.start(self.to_server()?, dbs)
     }
     fn to_server(&self) -> Result<Other> {
-        Ok(Other::Server(self.server().context("no server is set")?, None))
+        Ok(Other::Server(self.server().ok_or(NoServer::SET)?, None))
     }
     /// Goes on until `pause` says so after a batch. The result comes once at the end, also if it was
     /// cancelled in between.
@@ -836,7 +847,7 @@ impl App {
     /// the requests and their codes to the administrator first, see `Tenant::join_requests`.
     pub fn admit_everyone(&self) -> Result<Vec<String>> {
         let admin = &*self.need_admin()?;
-        let server = self.server().context("no server is set")?;
+        let server = self.server().ok_or(NoServer::SET)?;
         self.tenant.sync_join_requests(&server, admin)?;
         let waiting = self.tenant.join_requests(admin, false)?;
         if waiting.is_empty() {

@@ -10,6 +10,7 @@ use crate::lock::Mutex;
 use crate::store::{Cursor, Store};
 use crate::tenant::Kind;
 use crate::transfer::{Ack, Head, Peer, Scan};
+use crate::visible::Visible;
 use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -18,7 +19,11 @@ use std::sync::Arc;
 /// Answers a call for a store of the database `db`. `to` is where entries go that the other
 /// side sends, for example `WithoutPurged`; `methods` what it may ask, from `STORE_METHODS`.
 pub fn answer_for_store(call: &Call, db: &str, store: &Mutex<Store>, to: &dyn Peer, methods: &[&str]) -> Result<Value> {
-    asked::answer(call.method, call.args, db, store, to, methods)
+    answer_with(call, db, (store, &Visible::default()), to, methods)
+}
+/// The same for a device that may not see everything.
+pub(crate) fn answer_with(call: &Call, db: &str, from: (&Mutex<Store>, &Visible), to: &dyn Peer, methods: &[&str]) -> Result<Value> {
+    asked::answer(call.method, call.args, db, from, to, methods)
 }
 
 /// A store of a database on another device.

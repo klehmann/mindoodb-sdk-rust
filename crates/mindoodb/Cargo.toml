@@ -7,6 +7,9 @@ publish.workspace = true
 license.workspace = true
 rust-version = "1.95"
 
+[lints]
+workspace = true
+
 [features]
 default = ["direct"]
 # Sync from device to device without a server. Brings Iroh and Tokio.

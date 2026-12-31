@@ -16,6 +16,13 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 
 type Why = Option<(Class, String)>;
+/// What counts for entries of an author without a receipt.
+struct Author {
+    access: Access,
+    only_own: bool,
+    /// Document keys the person has lost.
+    lost: HashSet<String>,
+}
 
 /// Lets only entries into a store that a server would take, too.
 pub(crate) struct Checked<'a> {
@@ -26,7 +33,7 @@ impl<'a> Checked<'a> {
     pub fn new(db: &'a Db<'a>, to: &'a dyn Peer) -> Self {
         Self { db, to }
     }
-    fn refuse(&self, e: &Entry, batch: &[Entry], has_receipt: bool, authors: &mut HashMap<String, (Access, bool)>) -> Result<Why> {
+    fn refuse(&self, e: &Entry, batch: &[Entry], has_receipt: bool, authors: &mut HashMap<String, Author>) -> Result<Why> {
         let (m, id, tenant) = (&e.meta, self.db.id.as_str(), self.db.tenant);
         let (by, d) = (m.created_by_public_key.as_str(), tenant.directory()?);
         let no = |class, why: String| Ok(Some((class, why)));
@@ -49,9 +56,13 @@ impl<'a> Checked<'a> {
             return no(Class::Policy, "asks for erasing, which only a server passes on".into());
         }
         if !authors.contains_key(by) {
-            authors.insert(by.into(), (tenant.db_access(by, id)?, tenant.is_limited_to_own(by, id)?));
+            let (access, only_own) = (tenant.db_access(by, id)?, tenant.is_limited_to_own(by, id)?);
+            authors.insert(by.into(), Author { access, only_own, lost: tenant.revoked_keys(by)? });
         }
-        let (access, only_own) = &authors[by];
+        let Author { access, only_own, lost } = &authors[by];
+        if lost.contains(&m.decryption_key_id) {
+            return no(Class::RevokedKey, "uses a key that was taken away from its author".into());
+        }
         if let Some(why) = access.refuses_write(id, &m.doc_id) {
             return no(Class::Policy, format!("denied: {why}"));
         }
@@ -158,7 +169,8 @@ impl Db<'_> {
         self.after_pull(kind)?;
         Ok(ack)
     }
-    /// Why a device with this key gets nothing of the database from another device.
+    /// Why a device with this key gets nothing of the database from another device. For what is left
+    /// out otherwise see `Tenant::visible_to`.
     pub fn refuses_device(&self, pem: &str) -> Result<Option<String>> {
         let t = self.tenant;
         if self.id == rights::JOIN_REQUESTS_DB {
@@ -167,29 +179,6 @@ impl Db<'_> {
         let access = t.db_access(pem, &self.id)?;
         if !access.reads() {
             return Ok(Some(access.reason));
-        }
-        // A server leaves out what somebody may not see. Here it is all or nothing.
-        if t.is_limited_to_own(pem, &self.id)? {
-            return Ok(Some("this user sees only some documents of it, which takes a server".into()));
-        }
-        if self.id == DIRECTORY_DB {
-            return Ok(None);
-        }
-        let revoked = t.revoked_keys(pem)?;
-        if !revoked.is_empty() {
-            for kind in [Kind::Docs, Kind::Attachments] {
-                let (store, mut cursor) = (self.peer(kind)?, None);
-                loop {
-                    let page = store.scan(cursor.as_ref(), 1000)?;
-                    if page.entries.iter().any(|m| revoked.contains(&m.decryption_key_id)) {
-                        return Ok(Some("a key was taken away from this user, which takes a server".into()));
-                    }
-                    cursor = page.next_cursor;
-                    if !page.has_more {
-                        break;
-                    }
-                }
-            }
         }
         Ok(None)
     }

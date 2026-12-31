@@ -72,6 +72,7 @@ pub fn on_purpose(how: &str) {
         std::hint::black_box([n; 64])[(n % 64) as usize] + deeper(std::hint::black_box(n + 1)) + 1
     }
     match how {
+        // SAFETY: none. This is meant to crash, and is only compiled with the feature `crash`.
         "memory" => unsafe { std::ptr::write_volatile(std::hint::black_box(8 as *mut u64), 1) },
         "stack" => drop(std::hint::black_box(deeper(0))),
         _ => panic!("a panic on purpose"),
@@ -86,6 +87,7 @@ fn say(line: &str) {
     }
     let Ok(line) = std::ffi::CString::new(line.replace('\0', " ")) else { return };
     // 6 is ERROR.
+    // SAFETY: both texts end with a zero and live longer than the call.
     unsafe { __android_log_write(6, c"MindooDB".as_ptr(), line.as_ptr()) };
 }
 #[cfg(target_os = "ios")]
@@ -95,6 +97,7 @@ fn say(line: &str) {
     }
     let Ok(line) = std::ffi::CString::new(line.replace('\0', " ")) else { return };
     // 3 is LOG_ERR.
+    // SAFETY: the format takes exactly one text. Both end with a zero and live longer than the call.
     unsafe { syslog(3, c"%s".as_ptr(), line.as_ptr()) };
 }
 /// A worker ends with a panic, and all that the page would learn is `unreachable`.

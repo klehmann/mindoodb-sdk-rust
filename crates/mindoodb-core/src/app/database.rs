@@ -2,6 +2,7 @@
 //! conflicts, copies, searching. The calls and answers of `MindooDB` in the TypeScript variant, as JSON;
 //! see `person.rs` for the tenant.
 use super::directory::{Call, Writing};
+use super::edit::change_by_steps;
 use super::host::state;
 use super::person::{reader, refs, Sealing};
 use super::{others, App};
@@ -9,8 +10,8 @@ use crate::archive::{Archive, ExportOptions, Files, ImportOptions};
 use crate::conflicts::{Conflict, Search, Side};
 use crate::copy::{Copied, CopyOptions, Feasibility, Obstacle, Selector, Strategy, Target};
 use crate::crypto::{b64, unb64};
-use crate::db::Db;
-use crate::edit::{At, Move, Path, Seg};
+use crate::db::{Db, StoppedInPart};
+use crate::edit::{At, DocumentUpdate, Move, Path, Seg};
 use crate::entry::EntryMeta;
 use crate::framing::{put_chunk, Reader as Chunks};
 use crate::fulltext::TextSearch;
@@ -291,6 +292,25 @@ impl App {
         let doc = || db.get(&text(0)?);
         Ok(Some(match call {
             "deleteDocument" => db.delete_as(who, &text(0)?).map(|()| Value::Null)?,
+            // `[[id, change]]`: an update, or steps as in `write_doc`. If a later part fails, the ones before it are named.
+            // `undeleteDocuments` gets the ids, and how many of them are one part.
+            "applyDocumentUpdates" | "changeDocuments" | "undeleteDocuments" => {
+                let done = if call == "changeDocuments" {
+                    change_by_steps(&db, who, arg(args, 0)?)
+                } else if call == "undeleteDocuments" {
+                    let ids = ids(0)?;
+                    db.undelete_all_with(who, &ids.iter().map(String::as_str).collect::<Vec<_>>(), arg(args, 1)?)
+                } else {
+                    let updates: Vec<(String, DocumentUpdate)> = arg(args, 0)?;
+                    let updates: Vec<_> = updates.iter().map(|(id, u)| (id.as_str(), u.clone())).collect();
+                    db.update_all_with(who, &updates)
+                };
+                match done.map_err(|e| e.downcast::<StoppedInPart>()) {
+                    Ok(done) => serde_json::to_value(done)?,
+                    Err(Ok(s)) => json!({ "changed": s.done.changed, "skipped": s.done.skipped, "failed": format!("{:#}", s.cause) }),
+                    Err(Err(e)) => return Err(e),
+                }
+            }
             "undeleteDocument" => db.undelete_as(who, &text(0)?).map(|()| Value::Null)?,
 
             // ---- who can read it

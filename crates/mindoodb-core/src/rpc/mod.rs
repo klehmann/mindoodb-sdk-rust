@@ -32,6 +32,7 @@ pub(crate) use http::ask;
 pub use http::{feed_event, Request};
 pub use later::{Later, NotYet, Question};
 pub use locator::Locator;
+pub(crate) use store::answer_with;
 pub use store::{answer_for_store, PeerStore};
 
 pub const PROTOCOL: &str = "mindoodb/sync-v5";

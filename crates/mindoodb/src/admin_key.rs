@@ -1,6 +1,7 @@
 use crate::{MemberDevice, Result};
 use mindoodb_core::app::App;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use mindoodb_core::admin_parts::Request as AdminKeyRequest;
 pub use mindoodb_core::app::{AdminAccess, AdminKey as AdminKeyState, AdminKeySheet};
@@ -12,7 +13,7 @@ pub use mindoodb_core::app::{AdminAccess, AdminKey as AdminKeyState, AdminKeyShe
 /// # fn f(phone: &mindoodb::Tenant, tablet: &mindoodb::Tenant) -> mindoodb::Result<()> {
 /// let sheet = phone.admin_key().share()?;                  // after a second device was added: print `sheet.code`
 ///
-/// tablet.admin_key().ask("Let Ben in")?;                   // later, to be administrator for five minutes
+/// tablet.admin_key().ask("Let Ben in")?;                   // later, to be administrator for five minutes; or `ask_and_wait`
 /// phone.sync(&[])?;
 /// for request in phone.admin_key().requests()? {           // show it, and only if the person agrees:
 ///     phone.admin_key().answer(&request, true)?;
@@ -47,6 +48,12 @@ impl AdminKey {
     /// there and one here, [`state`](Self::state) has the answer. Nobody answers after ten minutes.
     pub fn ask(&self, reason: &str) -> Result<()> {
         Ok(self.0.ask_for_admin_key(reason)?)
+    }
+    /// The same, and waits for the answer, for at most so long: ten minutes are enough, then nobody can answer any more. No
+    /// [`sync`](crate::Tenant::sync) is needed here. [`access`](AdminKeyState::access) is `Open` if the person agreed, `Refused` if not,
+    /// and `Asked` if nobody has answered. The other device has to learn of it, see [`requests`](Self::requests).
+    pub fn ask_and_wait(&self, reason: &str, time: Duration) -> Result<AdminKeyState> {
+        Ok(self.0.ask_for_admin_key_and_wait(reason, time)?)
     }
     /// Opens the key with the code of the sheet.
     pub fn open(&self, code: &str) -> Result<()> {

@@ -243,6 +243,12 @@ pub(super) fn databases(here: &str, db: &str, design: &str) -> BTreeSet<(Option<
     let one = |s: Source| if s.is_elsewhere(here) { (s.tenant, s.db) } else { (None, super::draft::beside(db, &s.db)) };
     sources.into_iter().map(one).collect()
 }
+#[derive(Deserialize)]
+struct OneUpdate {
+    id: String,
+    update: DocumentUpdate,
+}
+
 impl App {
     /// A page of a view: documents below categories, sorted and with totals. The rows stay on
     /// this device, so the next call with this design only reads what changed. Those of designs
@@ -308,8 +314,22 @@ impl App {
         let db = self.db(db)?;
         db.update(&mut db.get(id)?, update)
     }
+    /// `change_doc` for many documents, with few writes: `[{ "id": .., "update": { .. } }]`. Returns
+    /// `{ "changed": [ids], "skipped": [ids] }`; skipped are those that are missing, deleted or encrypted with a key
+    /// that is not here. They are written in parts, in this order. Of a part where one fails nothing is written.
+    pub fn change_docs(&self, db: &str, updates: &str) -> Result<String> {
+        let updates: Vec<OneUpdate> = serde_json::from_str(updates).context("the updates are not valid")?;
+        let updates: Vec<(&str, DocumentUpdate)> = updates.iter().map(|u| (u.id.as_str(), u.update.clone())).collect();
+        Ok(serde_json::to_string(&self.db(db)?.update_all(&updates)?)?)
+    }
     pub fn undelete_doc(&self, db: &str, id: &str) -> Result<()> {
         self.db(db)?.undelete(id)
+    }
+    /// For many documents: a JSON list of their ids. Returns the same as `change_docs`; skipped are also those that are
+    /// not deleted.
+    pub fn undelete_docs(&self, db: &str, ids: &str) -> Result<String> {
+        let ids: Vec<&str> = serde_json::from_str(ids).context("the ids are not valid")?;
+        Ok(serde_json::to_string(&self.db(db)?.undelete_all(&ids)?)?)
     }
     /// `limit` changes of a document from the one numbered `from` on, the oldest first.
     /// Returns `{ "changes": [..], "next": number or null }`.

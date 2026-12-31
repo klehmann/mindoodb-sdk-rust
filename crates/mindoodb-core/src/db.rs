@@ -16,7 +16,9 @@ use crate::trust::{Directory, Reason, DIRECTORY_DB, HEAD};
 use crate::{ids, plan, value, Entry, EntryMeta, KeyRing, Store};
 use anyhow::{bail, ensure, Result};
 use automerge::ChangeHash;
+use serde::Serialize;
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Clones see the same data.
@@ -43,6 +45,55 @@ pub struct Db<'a> {
 impl std::fmt::Debug for Db<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(&self.origin())
+    }
+}
+
+/// Limits of one part of `Db::change_all`, the same as in TypeScript.
+const PART_CHANGES: usize = 200;
+const PART_BYTES: usize = 4 * 1024 * 1024;
+
+/// What `Db::change_all` did, by id and without repetition.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Changed {
+    pub changed: Vec<String>,
+    /// Missing, deleted (to undelete: not deleted), or encrypted with a key that is not on this device.
+    pub skipped: Vec<String>,
+}
+
+#[derive(Default)]
+struct Touched {
+    changed: HashSet<String>,
+    skipped: HashSet<String>,
+}
+impl Touched {
+    fn in_order_of(mut self, ids: &[&str]) -> Changed {
+        let mut out = Changed::default();
+        for id in ids {
+            if self.changed.remove(*id) {
+                self.skipped.remove(*id);
+                out.changed.push(id.to_string());
+            } else if self.skipped.remove(*id) {
+                out.skipped.push(id.to_string());
+            }
+        }
+        out
+    }
+}
+
+/// A part of `Db::change_all` failed, and the ones before it are written. Find out with `Error::downcast_ref`.
+#[derive(Debug)]
+pub struct StoppedInPart {
+    pub done: Changed,
+    pub cause: anyhow::Error,
+}
+impl std::fmt::Display for StoppedInPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Changed {} documents, then failed: {:#}", self.done.changed.len(), self.cause)
+    }
+}
+impl std::error::Error for StoppedInPart {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
     }
 }
 
@@ -529,6 +580,152 @@ impl Db<'_> {
             crate::edit::set_all(d, fields)?;
             remove.iter().try_for_each(|k| d.remove(*k))
         })
+    }
+    /// Does `f` to every one of the documents, with few writes. `f` gets the position in `ids`; an id that occurs twice is
+    /// changed twice.
+    ///
+    /// Every document gets the same entry as with `edit`. They are written in parts of up to 200 changes or 4 MiB. Of a part
+    /// where one fails nothing is written. If it is not the first one, the error is `StoppedInPart`.
+    pub fn change_all(&self, ids: &[&str], f: impl FnMut(usize, &mut Draft) -> Result<()>) -> Result<Changed> {
+        self.change_all_with(&self.tenant.who, ids, PART_CHANGES, f)
+    }
+    pub fn change_all_with(
+        &self,
+        who: &Identity,
+        ids: &[&str],
+        part: usize,
+        f: impl FnMut(usize, &mut Draft) -> Result<()>,
+    ) -> Result<Changed> {
+        self.in_parts(who, "doc_change", ids, part, |_| Ok(None), f)
+    }
+    /// `undelete` for many documents, written like in `change_all`. Those that are not deleted count as skipped.
+    pub fn undelete_all(&self, ids: &[&str]) -> Result<Changed> {
+        self.undelete_all_with(&self.tenant.who, ids, PART_CHANGES)
+    }
+    pub fn undelete_all_with(&self, who: &Identity, ids: &[&str], part: usize) -> Result<Changed> {
+        self.in_parts(who, "doc_undelete", ids, part, |_| Ok(None), |_, d| keep_attachments(d))
+    }
+    /// `update` for many documents, written like in `change_all`.
+    pub fn update_all(&self, updates: &[(&str, DocumentUpdate)]) -> Result<Changed> {
+        self.update_all_with(&self.tenant.who, updates)
+    }
+    pub fn update_all_with(&self, who: &Identity, updates: &[(&str, DocumentUpdate)]) -> Result<Changed> {
+        let ids: Vec<&str> = updates.iter().map(|(id, _)| *id).collect();
+        let base = |i: usize| updates[i].1.check().and_then(|()| updates[i].1.base());
+        self.in_parts(who, "doc_change", &ids, PART_CHANGES, base, |i, d| d.apply(&updates[i].1))
+    }
+    fn in_parts(
+        &self,
+        who: &Identity,
+        kind: &str,
+        ids: &[&str],
+        part: usize,
+        base: impl Fn(usize) -> Result<Option<Vec<ChangeHash>>>,
+        mut f: impl FnMut(usize, &mut Draft) -> Result<()>,
+    ) -> Result<Changed> {
+        self.check_writable(who)?;
+        let (mut done, mut next) = (Touched::default(), 0);
+        while next < ids.len() {
+            let end = ids.len().min(next.saturating_add(part.max(1)));
+            match self.change_part(who, kind, ids, next..end, &base, &mut f) {
+                Ok((part, after)) => {
+                    done.changed.extend(part.changed);
+                    done.skipped.extend(part.skipped);
+                    next = after;
+                }
+                Err(e) if done.changed.is_empty() => return Err(e),
+                Err(cause) => return Err(StoppedInPart { done: done.in_order_of(ids), cause }.into()),
+            }
+        }
+        Ok(done.in_order_of(ids))
+    }
+    /// Returns also where the next part begins: it ends early if it gets too large.
+    fn change_part(
+        &self,
+        who: &Identity,
+        kind: &str,
+        ids: &[&str],
+        range: std::ops::Range<usize>,
+        base: impl Fn(usize) -> Result<Option<Vec<ChangeHash>>>,
+        mut f: impl FnMut(usize, &mut Draft) -> Result<()>,
+    ) -> Result<(Touched, usize)> {
+        // For all of them, also those encrypted with the key of their readers.
+        let mut key_ids = HashSet::new();
+        for id in &ids[range.clone()] {
+            key_ids.extend(self.store().doc_metas(id)?.into_iter().map(|m| m.decryption_key_id));
+        }
+        let keys = self.ring(key_ids.iter().map(String::as_str))?;
+
+        let mut out = Touched::default();
+        let mut docs: Vec<Document> = vec![];
+        let mut at: HashMap<&str, usize> = HashMap::new();
+        // Dropped without `keep`, the files are removed again.
+        let mut written: Vec<(usize, Entry, Files)> = vec![];
+        let (mut bytes, mut next) = (0, range.start);
+        while next < range.end && bytes < PART_BYTES {
+            let (i, id) = (next, ids[next]);
+            next += 1;
+            if !at.contains_key(id) {
+                let Some(mut doc) = self.get_for(kind, id)? else {
+                    out.skipped.insert(id.into());
+                    continue;
+                };
+                doc.check_heads(&self.store())?;
+                self.check_fixed_rules(who, kind, id, None)?;
+                at.insert(id, docs.len());
+                docs.push(doc);
+            } else if kind == "doc_undelete" {
+                continue;
+            }
+            let doc = &mut docs[at[id]];
+            let before = doc.am.get_heads();
+            let files = self.files(&keys, who, id, doc.key_id())?;
+            let entry = doc.write(kind, self.by(&keys, who), base(i)?.as_deref(), Some(&files), |d| f(i, d))?;
+            self.check_rules(who, kind, doc, Some(&before), false)?;
+            bytes += entry.data.len();
+            written.push((at[id], entry, files));
+        }
+
+        // Someone else may have deleted one meanwhile, or brought it back.
+        let mut gone = HashSet::new();
+        for (n, doc) in docs.iter().enumerate() {
+            let known = self.store().replay_ids(&doc.id)?.iter().all(|id| doc.knows(id));
+            if !known && self.get_for(kind, &doc.id)?.is_none() {
+                gone.insert(n);
+                out.skipped.insert(doc.id.clone());
+            }
+        }
+        written.retain(|(n, ..)| !gone.contains(n));
+        let (mut entries, mut uploads) = (vec![], vec![]);
+        for (n, entry, files) in written {
+            out.changed.insert(docs[n].id.clone());
+            entries.push(entry);
+            uploads.push(files);
+        }
+        self.put(&entries)?;
+        uploads.into_iter().try_for_each(Files::keep)?;
+        for (_, doc) in docs.iter_mut().enumerate().filter(|(n, _)| !gone.contains(n)) {
+            self.note_written(doc);
+            self.snapshot_if_due(&keys, who, doc);
+        }
+        Ok((out, next))
+    }
+    /// None for what is missing or encrypted with a key that is not on this device, and for what is deleted, or to undelete, is not.
+    fn get_for(&self, kind: &str, id: &str) -> Result<Option<Document>> {
+        let undelete = kind == "doc_undelete";
+        match if undelete { self.load(id, None) } else { self.get(id) } {
+            Ok(d) => Ok(Some(d).filter(|d| d.deleted == undelete)),
+            Err(e) if e.downcast_ref::<Gone>().is_some() => Ok(None),
+            Err(e) => {
+                let metas = plan::grounded(self.valid_metas(id)?);
+                let unreadable = !metas.is_empty() && !self.can_read(&self.ring_for(&metas)?, &metas);
+                if unreadable {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
     fn write_as(
         &self,

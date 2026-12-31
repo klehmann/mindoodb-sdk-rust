@@ -4,10 +4,16 @@ members = ["crates/*"]
 default-members = ["crates/mindoodb"]
 
 [workspace.package]
-version = "0.0.8"
+version = "0.0.9"
 edition = "2021"
 publish = false
 license = "Apache-2.0"
+
+# Every `unsafe` block says why it is sound. The crate `dart` is left out: a tool writes most of it.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
 mindoodb-core = { path = "crates/mindoodb-core" }

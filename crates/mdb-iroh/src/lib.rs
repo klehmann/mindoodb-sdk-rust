@@ -31,6 +31,7 @@ use near::{Around, Near};
 // Iroh asks it for the name servers.
 #[cfg(target_os = "ios")]
 #[link(name = "resolv")]
+// SAFETY: it declares nothing.
 unsafe extern "C" {}
 
 const CONNECT: Duration = Duration::from_secs(30);

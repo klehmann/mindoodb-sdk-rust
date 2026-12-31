@@ -192,7 +192,7 @@ impl Transport {
             let retry_after = x.get_response_header("retry-after")?;
             Ok(Answer { status: x.status()?, body: js_sys::Uint8Array::new(&x.response()?).to_vec(), retry_after })
         };
-        run().map_err(|e: wasm_bindgen::JsValue| anyhow::anyhow!("request failed: {e:?}"))
+        run().map_err(|e: wasm_bindgen::JsValue| rpc::broken(format!("request failed: {e:?}")))
     }
 }
 

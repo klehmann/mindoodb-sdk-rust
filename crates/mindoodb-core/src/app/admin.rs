@@ -463,7 +463,9 @@ impl App {
             Request::DeleteRule { id } => json(self.delete_rule(&id)?),
             Request::AdminKey => json(self.admin_key()?),
             Request::ShareAdminKey { devices } => json(self.share_admin_key(devices.as_deref())?),
-            Request::AskForAdminKey { reason } => json(self.ask_for_admin_key(&reason)?),
+            Request::AskForAdminKey { reason, waits: false } => json(self.ask_for_admin_key(&reason)?),
+            Request::AskForAdminKey { reason, waits: true } => json(self.ask_for_admin_key_soon(&reason)?),
+            Request::AdminAnswer => json(self.fetch_admin_answer()?),
             Request::OpenAdminKey { code } => json(self.open_admin_key(&code)?),
             Request::LockAdminKey => {
                 self.lock_admin_key();
@@ -534,77 +536,197 @@ impl App {
 #[allow(clippy::enum_variant_names)]
 enum Request {
     Members,
-    RemoveMember { name: String, device: Option<String>, wipe: bool },
-    CancelWipe { name: String, device: Option<String> },
+    RemoveMember {
+        name: String,
+        device: Option<String>,
+        wipe: bool,
+    },
+    CancelWipe {
+        name: String,
+        device: Option<String>,
+    },
     Groups,
-    AddToGroup { group: String, members: Vec<String> },
-    RemoveFromGroup { group: String, members: Vec<String> },
-    DeleteGroup { group: String },
-    Access { database: Option<String> },
-    SetAccess { database: Option<String>, access: Option<Access> },
+    AddToGroup {
+        group: String,
+        members: Vec<String>,
+    },
+    RemoveFromGroup {
+        group: String,
+        members: Vec<String>,
+    },
+    DeleteGroup {
+        group: String,
+    },
+    Access {
+        database: Option<String>,
+    },
+    SetAccess {
+        database: Option<String>,
+        access: Option<Access>,
+    },
     Rules,
-    SetRule { rule: AccessRule },
-    DeleteRule { id: String },
+    SetRule {
+        rule: AccessRule,
+    },
+    DeleteRule {
+        id: String,
+    },
     AdminKey,
     ShareAdminKey {
         #[serde(default)]
         devices: Option<Vec<String>>,
     },
-    AskForAdminKey { reason: String },
-    OpenAdminKey { code: String },
+    AskForAdminKey {
+        reason: String,
+        /// Somebody waits with `adminAnswer` then, so it does not matter if the server cannot be reached right now.
+        #[serde(default)]
+        waits: bool,
+    },
+    AdminAnswer,
+    OpenAdminKey {
+        code: String,
+    },
     LockAdminKey,
     AdminKeyRequests,
-    AnswerAdminKey { id: String, allow: bool },
+    AnswerAdminKey {
+        id: String,
+        allow: bool,
+    },
     RecoveryContacts,
-    SetRecoveryContacts { members: Vec<String> },
+    SetRecoveryContacts {
+        members: Vec<String>,
+    },
     RemoveRecoveryContacts,
     PeopleToHelp,
-    HelpToRecover { name: String },
-    CreateRecoverySheet { password: String },
+    HelpToRecover {
+        name: String,
+    },
+    CreateRecoverySheet {
+        password: String,
+    },
     RemoveRecoverySheets,
     RecoveryProtection,
     Admins,
-    RequestToBeAdmin { label: String, password: String },
-    ReadAdminRequest { request: String },
-    AddAdmin { request: String, from: Option<i64> },
-    EndAdmin { id: String, at: Option<i64> },
-    ResumeAdmin { id: String },
+    RequestToBeAdmin {
+        label: String,
+        password: String,
+    },
+    ReadAdminRequest {
+        request: String,
+    },
+    AddAdmin {
+        request: String,
+        from: Option<i64>,
+    },
+    EndAdmin {
+        id: String,
+        at: Option<i64>,
+    },
+    ResumeAdmin {
+        id: String,
+    },
     Keys,
-    CreateKey { id: String, title: Option<String>, comment: Option<String>, members: Vec<String> },
-    ShareKey { id: String, members: Vec<String> },
-    UnshareKey { id: String, members: Vec<String> },
-    DeleteKey { id: String },
-    DatabaseKey { database: String },
-    SetDatabaseKey { database: String, id: Option<String> },
-    Purge { database: String, documents: Vec<String>, reason: Option<String> },
+    CreateKey {
+        id: String,
+        title: Option<String>,
+        comment: Option<String>,
+        members: Vec<String>,
+    },
+    ShareKey {
+        id: String,
+        members: Vec<String>,
+    },
+    UnshareKey {
+        id: String,
+        members: Vec<String>,
+    },
+    DeleteKey {
+        id: String,
+    },
+    DatabaseKey {
+        database: String,
+    },
+    SetDatabaseKey {
+        database: String,
+        id: Option<String>,
+    },
+    Purge {
+        database: String,
+        documents: Vec<String>,
+        reason: Option<String>,
+    },
     Purges,
-    CancelPurge { id: String },
+    CancelPurge {
+        id: String,
+    },
     AllowedDatabases,
-    SetAllowedDatabases { databases: Option<Vec<String>> },
+    SetAllowedDatabases {
+        databases: Option<Vec<String>>,
+    },
     TrustedServers,
-    TrustServer { url: String },
-    DistrustServer { id: String },
+    TrustServer {
+        url: String,
+    },
+    DistrustServer {
+        id: String,
+    },
     GuestAccess,
-    SetGuestAccess { access: Option<super::GuestAccess> },
-    CreateGuestLink { new: super::NewGuestLink },
+    SetGuestAccess {
+        access: Option<super::GuestAccess>,
+    },
+    CreateGuestLink {
+        new: super::NewGuestLink,
+    },
     GuestLinks,
-    GuestLinkUse { id: String },
-    RevokeGuestLink { id: String },
-    SetGuestLinkPin { id: String, pin: String },
+    GuestLinkUse {
+        id: String,
+    },
+    RevokeGuestLink {
+        id: String,
+    },
+    SetGuestLinkPin {
+        id: String,
+        pin: String,
+    },
     Apps,
     MyApps,
-    PublishApp { app: super::PublishedApp },
-    WithdrawApp { id: String },
+    PublishApp {
+        app: super::PublishedApp,
+    },
+    WithdrawApp {
+        id: String,
+    },
     SyncSetups,
     MyDatabases,
-    PublishSyncSetup { setup: super::SyncSetup },
-    WithdrawSyncSetup { id: String },
+    PublishSyncSetup {
+        setup: super::SyncSetup,
+    },
+    WithdrawSyncSetup {
+        id: String,
+    },
     GroupMails,
-    SetGroupMail { group: String, address: Option<String> },
+    SetGroupMail {
+        group: String,
+        address: Option<String>,
+    },
     TeamMailboxes,
-    CreateTeamMailbox { group: String },
-    RemoveTeamMailbox { group: String },
-    Service { service: super::Service },
-    SetService { service: super::Service, settings: Option<Value> },
-    Can { operation: Operation, database: String, id: Option<String>, fields: Option<Map<String, Value>> },
+    CreateTeamMailbox {
+        group: String,
+    },
+    RemoveTeamMailbox {
+        group: String,
+    },
+    Service {
+        service: super::Service,
+    },
+    SetService {
+        service: super::Service,
+        settings: Option<Value>,
+    },
+    Can {
+        operation: Operation,
+        database: String,
+        id: Option<String>,
+        fields: Option<Map<String, Value>>,
+    },
 }

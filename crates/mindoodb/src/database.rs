@@ -1,4 +1,4 @@
-use crate::live::{Live, Subscription};
+use crate::live::{Live, LiveChannel, Subscription};
 use crate::navigator::{MergedList, Navigate, ViewNavigator};
 use crate::{AccessOperation, Agent, EditableText, Edits, Error, Object, Place, Query, Result, Timestamp, Value, ViewPage, ViewRows};
 use mindoodb_core::app::{self, App};
@@ -55,6 +55,13 @@ pub struct ChangedDocuments<T> {
     pub next: String,
     /// There are more right now.
     pub more: bool,
+}
+/// What [`Database::change_all`] did, by id.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct BulkChange {
+    pub changed: Vec<String>,
+    /// Missing, deleted, or encrypted with a key that is not here.
+    pub skipped: Vec<String>,
 }
 /// A file of a document.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -256,12 +263,22 @@ impl Database {
     pub fn change(&self, id: &str, update: &Value) -> Result<()> {
         Ok(self.core.change_doc(&self.name, id, &update.to_string())?)
     }
+    /// The same for many documents, by id, much faster than one by one. They are written in parts, in this order; of a part
+    /// where one fails nothing is written.
+    pub fn change_all(&self, updates: &[(&str, Value)]) -> Result<BulkChange> {
+        let updates: Vec<Value> = updates.iter().map(|(id, update)| json!({ "id": id, "update": update })).collect();
+        Ok(serde_json::from_str(&self.core.change_docs(&self.name, &Value::Array(updates).to_string())?)?)
+    }
     /// Marks it as deleted; its history stays.
     pub fn delete(&self, id: &str) -> Result<()> {
         Ok(self.core.delete_doc(&self.name, id)?)
     }
     pub fn undelete(&self, id: &str) -> Result<()> {
         Ok(self.core.undelete_doc(&self.name, id)?)
+    }
+    /// The same for many documents, written like in `change_all`. Skipped are also those that are not deleted.
+    pub fn undelete_all(&self, ids: &[&str]) -> Result<BulkChange> {
+        Ok(serde_json::from_str(&self.core.undelete_docs(&self.name, &serde_json::to_string(ids)?)?)?)
     }
     /// Whether the person at this device may do it, without doing it: for a button that is missing otherwise.
     /// `Create` with the fields, others with the id of the document, `Change` also with the fields that change. Without
@@ -352,6 +369,19 @@ impl Database {
     /// The same for all changes of the database, here or by a sync.
     pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) -> Result<Subscription> {
         Ok(Subscription(self.core.watch(&self.name, f)?))
+    }
+    /// Messages to whoever uses this database right now, such as "is typing" or who looks at what. The server passes them on
+    /// encrypted, and nobody keeps them: what has to last belongs in a document.
+    ///
+    /// ```no_run
+    /// # fn f(team: &mindoodb::Tenant) -> mindoodb::Result<()> {
+    /// let live = team.database("chat").live();
+    /// let _listening = live.on_message(|m| println!("{} {} {}", m.from, m.kind, m.data))?;
+    /// live.send("typing", mindoodb::json!({ "room": "lobby" }))?;
+    /// # Ok(()) }
+    /// ```
+    pub fn live(&self) -> LiveChannel {
+        LiveChannel::new(self.core.clone(), self.name.clone())
     }
     /// The documents that changed since the last time, each once and as it is now, to keep something else up to date, such
     /// as a search index or a server of your own. Keep `next` for the next time; it is only good for the database on this

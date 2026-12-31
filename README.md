@@ -4,7 +4,7 @@ MindooDB is a database that people share: documents and files that are on the de
 through a server that cannot read them. This package has all of it for programs in Rust, with its own small library inside. No other
 program has to run on the device, and no account with anybody is needed.
 
-> **Early version.** Version 0.0.8 is for trying it out. Names may still change.
+> **Early version.** Version 0.0.9 is for trying it out. Names may still change.
 
 MindooDB has the [Apache License 2.0](LICENSE): apps with it can be sold, and need not be open. `THIRD-PARTY.txt` has the licences of what is
 built in, such as SQLCipher. Apps have to show these to people, usually on a page "Licences".
@@ -18,7 +18,7 @@ Rust 1.95 or later, and a C compiler for SQLite. It runs on macOS, Linux and Win
 ```toml
 # Cargo.toml
 [dependencies]
-mindoodb = { git = "https://github.com/klehmann/mindoodb-sdk-rust", tag = "0.0.8" }
+mindoodb = { git = "https://github.com/klehmann/mindoodb-sdk-rust", tag = "0.0.9" }
 serde = { version = "1", features = ["derive"] }
 ```
 
